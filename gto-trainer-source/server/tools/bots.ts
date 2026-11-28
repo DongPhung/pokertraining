@@ -54,7 +54,7 @@ class Bot {
       this.ws.on('message', d => {
         const m = JSON.parse(d.toString()) as ServerMsg;
         if (!settled && (m.t === 'welcome' || m.t === 'roomFull' || m.t === 'noRoom')) { settled = true; resolve(m); }
-        if (m.t === 'welcome') { this.token = m.token; this.seat = m.seat; }
+        if (m.t === 'welcome') { this.token = m.token; this.seat = m.seat ?? -1; }
         this.onMessage(m);
       });
       this.ws.on('error', e => { if (!settled) { settled = true; reject(e); } });

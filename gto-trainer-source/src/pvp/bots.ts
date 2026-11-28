@@ -35,6 +35,18 @@ export function warmBots() {
   }
 }
 
+/** Fast seeded integer source (mulberry32) — one crypto seed per bot decision is plenty. */
+export function seededRandInt(seed: number): (n: number) => number {
+  let a = seed >>> 0;
+  return (n: number) => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 0x100000000) * n);
+  };
+}
+
 const unseenShuffled = (known: Set<Card>, randInt: (n: number) => number): Card[] => {
   const rest: Card[] = [];
   for (let c = 0; c < 52; c++) if (!known.has(c)) rest.push(c);

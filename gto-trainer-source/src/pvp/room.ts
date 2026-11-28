@@ -131,6 +131,7 @@ export class Room {
     if (!m) { this.err(connId, 'badMessage'); return; }
     if (m.t === 'ping') { this.io.send(connId, { t: 'pong', c: m.c, s: now }); this.flush(); return; }
     if (m.t === 'hello') this.hello(connId, c, m, now);
+    else if (c.playerId && this.table.isPending(c.playerId) && m.t === 'leave') this.leaveRoom(c.playerId, now);
     else if (!c.playerId || !this.table.player(c.playerId)) this.err(connId, 'notJoined');
     else this.handle(connId, c.playerId, m, now);
     this.flush();
@@ -147,9 +148,16 @@ export class Room {
   // ------------------------------------------------------------ handlers
 
   private hello(connId: string, c: Conn, m: Extract<ClientMsg, { t: 'hello' }>, now: number) {
-    if (c.playerId && this.table.player(c.playerId)) { this.err(connId, 'alreadyJoined'); return; }
+    if (c.playerId && this.knows(c.playerId)) { this.err(connId, 'alreadyJoined'); return; }
     // resume with a token
     const pid = m.token ? this.tokens.get(m.token) : undefined;
+    if (m.token && pid && this.table.isPending(pid)) {
+      for (const other of this.connsOf(pid)) if (other !== connId) { this.io.send(other, { t: 'replaced' }); this.drop(other, CLOSE.replaced, 'replaced'); }
+      c.playerId = pid;
+      c.sentVersion = -1;
+      this.io.send(connId, { t: 'welcome', code: this.code, token: m.token, seat: null, resumed: true });
+      return;
+    }
     if (m.token && pid && this.table.player(pid) && !this.table.player(pid)!.leaving) {
       for (const other of this.connsOf(pid)) if (other !== connId) {
         this.io.send(other, { t: 'replaced' });
@@ -189,11 +197,7 @@ export class Room {
       case 'seat': if (!t.moveSeat(pid, m.seat)) this.err(connId, 'cannotMove'); break;
       case 'sitOut': t.sitOut(pid); break;
       case 'sitIn': t.sitIn(pid, now); break;
-      case 'leave':
-        t.leave(pid, now);
-        this.removeTokensOf(pid);
-        for (const id of this.connsOf(pid)) { this.io.send(id, { t: 'left' }); this.drop(id, CLOSE.normal, 'left'); }
-        break;
+      case 'leave': this.leaveRoom(pid, now); break;
       case 'emoji': {
         const last = this.lastEmoji.get(pid) ?? -Infinity;
         if (now - last < EMOJI_COOLDOWN_MS) { this.err(connId, 'slowDown'); break; }
@@ -208,6 +212,7 @@ export class Room {
         else if (m.cmd === 'pause') t.setPaused(pid, true, now);
         else if (m.cmd === 'resume') t.setPaused(pid, false, now);
         else if (m.cmd === 'next') t.dealNow(pid, now);
+        else if (m.cmd === 'addBot') { const r = t.addBot(pid, m.seat, now); if (!r.ok) this.err(connId, 'cannotAddBot'); }
         else if (m.cmd === 'kick') {
           const target = t.seats[m.seat!];
           if (target && t.kick(pid, m.seat!, now)) {
@@ -222,11 +227,20 @@ export class Room {
 
   // ------------------------------------------------------------ helpers
 
+  private leaveRoom(pid: string, now: number) {
+    this.table.leave(pid, now);
+    this.removeTokensOf(pid);
+    for (const id of this.connsOf(pid)) { this.io.send(id, { t: 'left' }); this.drop(id, CLOSE.normal, 'left'); }
+  }
+
+  /** seated, or queued for a bot's seat */
+  private knows(pid: string): boolean { return !!this.table.player(pid) || this.table.isPending(pid); }
+
   /** Send the new state (if it changed) and any finished-hand summaries to every joined connection. */
   private flush() {
     const v = this.table.version;
     for (const [id, c] of this.conns) {
-      if (!c.playerId || !this.table.player(c.playerId)) continue;
+      if (!c.playerId || !this.knows(c.playerId)) continue;
       if (c.sentVersion !== v) {
         this.io.send(id, { t: 'state', now: this.now, v: this.table.viewFor(c.playerId) });
         c.sentVersion = v;
@@ -238,8 +252,8 @@ export class Room {
 
   /** Players removed by the table (reconnect expiry): drop their tokens; tell any stray connection. */
   private forgetGonePlayers() {
-    for (const [tok, pid] of this.tokens) if (!this.table.player(pid)) this.tokens.delete(tok);
-    for (const [id, c] of this.conns) if (c.playerId && !this.table.player(c.playerId)) c.playerId = null;
+    for (const [tok, pid] of this.tokens) if (!this.knows(pid)) this.tokens.delete(tok);
+    for (const [id, c] of this.conns) if (c.playerId && !this.knows(c.playerId)) c.playerId = null;
   }
 
   private connsOf(pid: string): string[] {
@@ -258,7 +272,7 @@ export class Room {
     const c = this.conns.get(connId);
     this.conns.delete(connId);
     this.io.close(connId, code, reason);
-    if (c?.playerId && this.table.player(c.playerId) && !this.connsOf(c.playerId).length) this.table.disconnect(c.playerId, this.now);
+    if (c?.playerId && this.knows(c.playerId) && !this.connsOf(c.playerId).length) this.table.disconnect(c.playerId, this.now);
     if (this.conns.size === 0) this.emptySince = this.now;
   }
 }

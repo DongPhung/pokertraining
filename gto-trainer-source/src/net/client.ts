@@ -201,7 +201,7 @@ export class PvpClient {
     switch (m.t) {
       case 'welcome':
         ss.set(tokenKey(this.code), m.token);
-        this.seat = m.seat;
+        this.seat = m.seat ?? -1;
         this.status = 'open';
         this.retry = 0;
         break;

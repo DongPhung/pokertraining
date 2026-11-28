@@ -10,6 +10,8 @@
 import { type Card, secureShuffledDeck, cryptoRandomInt } from '../engine/cards';
 import { Hand, type Action, type Legal, type Street } from '../engine/game';
 import { type HudStats, emptyHud, updateHud } from '../engine/cash';
+import type { Profile } from '../bot/profiles';
+import { BOT_NAMES, BOT_PROFILES, botAction, seededRandInt } from './bots';
 
 export const PVP_SEATS = 8;
 export const PVP_SB = 50;
@@ -25,6 +27,10 @@ export const MAX_NAME = 16;
 export const MAX_PENDING_SUMMARIES = 30;
 
 export type JoinError = 'roomFull' | 'seatTaken' | 'badName' | 'alreadySeated';
+export type AddBotError = 'notHost' | 'roomFull' | 'seatTaken';
+/** How long a bot "thinks" before acting (uniform in [min, max]). */
+export const BOT_MIN_MS = 1_000;
+export const BOT_MAX_MS = 2_500;
 export type ActError = 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated';
 
 export interface PvpPlayer {
@@ -42,7 +48,14 @@ export interface PvpPlayer {
   leaving: boolean; // left (or kicked/expired) while still in a hand; removed when it ends
   handsPlayed: number;
   hud: HudStats;
+  /** server-side bot (added by the host); the profile is never shown to clients */
+  bot?: { profile: Profile };
+  /** bot giving its seat to a waiting player once the current hand ends */
+  yielding?: boolean;
 }
+
+/** A player waiting for a bot to give up its seat (the room was full of people + bots). */
+export interface PendingJoin { id: string; name: string; at: number; /** the bot giving up its seat */ botId: string; seat: number }
 
 export interface PublicSeat {
   seat: number;
@@ -67,6 +80,7 @@ export interface PublicSeat {
   /** latest action on the current street (or fold / all-in from earlier streets) */
   act?: { kind: 'check' | 'call' | 'bet' | 'raise' | 'allin' | 'fold'; to: number; latest: boolean };
   hud: HudStats;
+  bot: boolean;
 }
 
 export interface ResultView {
@@ -101,6 +115,8 @@ export interface TableView {
   seats: (PublicSeat | null)[];
   lastResult: ResultView | null;
   blinds: { sb: number; bb: number };
+  /** you are waiting for a bot to give you its seat after the current hand */
+  waitingSeat: boolean;
 }
 
 /** Everything one player is allowed to keep about a finished hand (for the room history). */
@@ -127,9 +143,12 @@ export interface PvpTiming {
   reconnectMs: number;
   nextHandMs: number;
   showdownMs: number;
+  botMinMs: number;
+  botMaxMs: number;
 }
 export const DEFAULT_TIMING: PvpTiming = {
   actionMs: ACTION_MS, reconnectMs: RECONNECT_MS, nextHandMs: NEXT_HAND_MS, showdownMs: SHOWDOWN_HAND_MS,
+  botMinMs: BOT_MIN_MS, botMaxMs: BOT_MAX_MS,
 };
 
 export interface PvpTableOptions {
@@ -163,6 +182,10 @@ export interface TableSnapshot {
   summaries: Record<string, HandSummary[]>;
   /** the current or last hand, rebuilt by replaying its actions on the same deck */
   hand: { stacks: number[]; button: number; deck: Card[]; actions: { type: string; to?: number }[] } | null;
+  // added with bots (absent in older snapshots)
+  pending?: PendingJoin[];
+  botSeq?: number;
+  botActAt?: number | null;
 }
 
 /** A seat's latest action on the current street (null if none / only blind posts). */
@@ -200,6 +223,11 @@ export class PvpTable {
   totalBoughtIn = 0;
   /** monotonically increasing; bumps on every visible change */
   version = 0;
+  /** players waiting for a bot's seat */
+  pending: PendingJoin[] = [];
+  /** when the bot to act will act */
+  botActAt: number | null = null;
+  private botSeq = 0;
 
   private now: number;
   private randInt: (n: number) => number;
@@ -221,6 +249,8 @@ export class PvpTable {
   }
   get players(): PvpPlayer[] { return this.seats.filter((p): p is PvpPlayer => p !== null); }
   get isFull(): boolean { return this.players.length >= PVP_SEATS; }
+  get humans(): PvpPlayer[] { return this.players.filter(p => !p.bot); }
+  isPending(id: string): boolean { return this.pending.some(q => q.id === id); }
 
   /** in the current hand (dealt and not yet finished) */
   inHand(p: PvpPlayer): boolean {
@@ -231,11 +261,18 @@ export class PvpTable {
     return !p.sittingOut && !p.leaving && p.connected && p.stack > 0;
   }
 
+  /** At least two players can be dealt in, and at least one of them is a person (bots never play alone). */
+  private canDeal(): boolean {
+    const ready = this.players.filter(p => this.canBeDealt(p));
+    return ready.length >= 2 && ready.some(p => !p.bot);
+  }
+
   /** Earliest pending deadline, for the server's alarm. */
   nextDeadline(): number | null {
     const ds: number[] = [];
     if (this.deadline !== null) ds.push(this.deadline);
     if (this.betweenUntil !== null) ds.push(this.betweenUntil);
+    if (this.botActAt !== null) ds.push(this.botActAt);
     for (const p of this.players) if (p.disconnectedAt !== null) ds.push(p.disconnectedAt + this.timing.reconnectMs);
     return ds.length ? Math.min(...ds) : null;
   }
@@ -252,15 +289,35 @@ export class PvpTable {
 
   // ---------------------------------------------------------------- seating
 
-  join(id: string, rawName: string, seat?: number, now = this.now): { ok: true; seat: number } | { ok: false; error: JoinError } {
+  /**
+   * Sit down. When the table is full of people and bots, a bot gives up its seat: at once if it
+   * is not in the current hand, otherwise after the hand (the joiner is queued: `seat: null`).
+   */
+  join(id: string, rawName: string, seat?: number, now = this.now): { ok: true; seat: number | null } | { ok: false; error: JoinError } {
     this.now = now;
-    if (this.player(id)) return { ok: false, error: 'alreadySeated' };
+    if (this.player(id) || this.isPending(id)) return { ok: false, error: 'alreadySeated' };
     const name = rawName.trim().replace(/\s+/g, ' ');
     if (name.length < 1 || name.length > MAX_NAME) return { ok: false, error: 'badName' };
-    if (this.isFull) return { ok: false, error: 'roomFull' };
+    if (!this.isFull && seat !== undefined && seat >= 0 && seat < PVP_SEATS && this.seats[seat] !== null) return { ok: false, error: 'seatTaken' };
+    if (this.isFull) {
+      const bots = this.players.filter(p => p.bot && !p.leaving && !p.yielding);
+      if (!bots.length) return { ok: false, error: 'roomFull' };
+      const free = bots.find(p => !this.inHand(p));
+      if (free) { this.removePlayer(free); seat = free.seat; }
+      else {
+        const b = bots[bots.length - 1];
+        b.yielding = true;
+        this.pending.push({ id, name, at: now, botId: b.id, seat: b.seat });
+        this.touch();
+        return { ok: true, seat: null };
+      }
+    }
+    return { ok: true, seat: this.seatPlayer(id, name, seat, now) };
+  }
+
+  private seatPlayer(id: string, name: string, seat: number | undefined, now: number): number {
     let s = seat ?? this.seats.findIndex(x => x === null);
-    if (s < 0 || s >= PVP_SEATS) s = this.seats.findIndex(x => x === null);
-    if (this.seats[s] !== null) return { ok: false, error: 'seatTaken' };
+    if (s < 0 || s >= PVP_SEATS || this.seats[s] !== null) s = this.seats.findIndex(x => x === null);
     this.seats[s] = {
       id, name, seat: s, stack: PVP_STACK, buyIns: 1, joinedAt: now, sittingOut: false, connected: true,
       disconnectedAt: null, timeouts: 0, autoTopup: false, leaving: false, handsPlayed: 0, hud: emptyHud(),
@@ -269,12 +326,34 @@ export class PvpTable {
     if (!this.hostId) this.hostId = id;
     this.touch();
     this.maybeStartWaiting(now);
+    return s;
+  }
+
+  /** Host: seat a bot (random hidden style) in an empty seat. */
+  addBot(byId: string, seat?: number, now = this.now): { ok: true; seat: number } | { ok: false; error: AddBotError } {
+    this.now = now;
+    if (byId !== this.hostId) return { ok: false, error: 'notHost' };
+    if (this.isFull) return { ok: false, error: 'roomFull' };
+    if (seat !== undefined && this.seats[seat] !== null) return { ok: false, error: 'seatTaken' };
+    const s = seat ?? this.seats.findIndex(x => x === null);
+    const used = new Set(this.players.map(p => p.name.toLowerCase()));
+    const name = BOT_NAMES.find(n => !used.has(n.toLowerCase())) ?? `Bot ${this.botSeq + 1}`;
+    const id = `bot:${++this.botSeq}`;
+    this.seats[s] = {
+      id, name, seat: s, stack: PVP_STACK, buyIns: 1, joinedAt: now, sittingOut: false, connected: true,
+      disconnectedAt: null, timeouts: 0, autoTopup: true, leaving: false, handsPlayed: 0, hud: emptyHud(),
+      bot: { profile: BOT_PROFILES[this.randInt(BOT_PROFILES.length)] },
+    };
+    this.totalBoughtIn += PVP_STACK;
+    this.touch();
+    this.maybeStartWaiting(now);
     return { ok: true, seat: s };
   }
 
   /** Voluntary leave (also used for kick and reconnect expiry). Stack is lost. */
   leave(id: string, now = this.now): void {
     this.now = now;
+    if (this.cancelPending(id)) return;
     const p = this.player(id);
     if (!p) return;
     this.summaries.delete(id);
@@ -286,7 +365,30 @@ export class PvpTable {
     } else {
       this.removePlayer(p);
     }
+    this.dropBotsIfAlone();
     this.touch();
+  }
+
+  /** A queued joiner gave up: the bot keeps its seat (unless someone else is still queued). */
+  private cancelPending(id: string): boolean {
+    const i = this.pending.findIndex(q => q.id === id);
+    if (i < 0) return false;
+    const [q] = this.pending.splice(i, 1);
+    const b = this.player(q.botId);
+    if (b) b.yielding = false;
+    this.touch();
+    return true;
+  }
+
+  /** Bots only play with people: once the last person has left, the bots go too. */
+  private dropBotsIfAlone() {
+    if (this.players.some(p => !p.bot && !p.leaving) || this.pending.length) return;
+    for (const b of this.players) {
+      if (!b.bot) continue;
+      if (this.inHand(b)) b.leaving = true;
+      else this.removePlayer(b);
+    }
+    if (this.phase === 'hand') this.settle(false);
   }
 
   kick(byId: string, targetSeat: number, now = this.now): boolean {
@@ -299,6 +401,7 @@ export class PvpTable {
 
   disconnect(id: string, now = this.now): void {
     this.now = now;
+    if (this.cancelPending(id)) return;
     const p = this.player(id);
     if (!p || p.leaving || !p.connected) return;
     p.connected = false;
@@ -367,7 +470,7 @@ export class PvpTable {
   start(byId: string, now = this.now): boolean {
     this.now = now;
     if (byId !== this.hostId || this.started) return false;
-    if (this.players.filter(p => this.canBeDealt(p)).length < 2) return false;
+    if (!this.canDeal()) return false;
     this.started = true;
     this.paused = false;
     this.startHand();
@@ -414,10 +517,13 @@ export class PvpTable {
     for (const p of this.players) {
       if (p.disconnectedAt !== null && now >= p.disconnectedAt + this.timing.reconnectMs) this.leave(p.id, now);
     }
+    // one bot decision per tick (keeps each server invocation short; the next one is due right away)
+    if (this.phase === 'hand' && this.hand && this.botActAt !== null && now >= this.botActAt) this.botTurn();
     // action timeout (loop: several timeouts can be overdue after a long sleep)
     let guard = 0;
     while (this.phase === 'hand' && this.hand && this.deadline !== null && now >= this.deadline && guard++ < 64) {
       const actor = this.seats[this.handSeats[this.hand.toAct]];
+      if (actor?.bot && this.handIds[this.hand.toAct] === actor.id) break; // bots act through botActAt
       if (actor) {
         actor.timeouts++;
         if (actor.timeouts >= TIMEOUTS_TO_SIT_OUT) actor.sittingOut = true;
@@ -428,7 +534,7 @@ export class PvpTable {
     }
     if (this.phase === 'between' && this.betweenUntil !== null && now >= this.betweenUntil) {
       this.betweenUntil = null;
-      if (this.started && !this.paused && this.players.filter(p => this.canBeDealt(p)).length >= 2) this.startHand();
+      if (this.started && !this.paused && this.canDeal()) this.startHand();
       else { this.phase = 'waiting'; this.touch(); }
     }
   }
@@ -450,7 +556,7 @@ export class PvpTable {
         leaving: p.leaving, needsTopup: p.stack === 0 && !dealt, inHand: dealt,
         folded: dealt && h ? h.folded[hi] : false, allIn: dealt && h ? h.allIn[hi] : false,
         bet: dealt && h ? h.streetBet[hi] : 0, hasCards: dealt && h ? !h.folded[hi] : false,
-        hud: { ...p.hud },
+        hud: { ...p.hud }, bot: !!p.bot,
       };
       if (hi >= 0 && this.phase !== 'waiting') ps.position = pos[hi];
       if (dealt && h) { const a = lastActionOf(h, hi); if (a) ps.act = a; }
@@ -488,6 +594,7 @@ export class PvpTable {
       seats,
       lastResult: this.phase === 'between' ? this.lastResult : null,
       blinds: { sb: PVP_SB, bb: PVP_BB },
+      waitingSeat: !!id && this.isPending(id),
     };
     if (h && me && this.handSeats[h.toAct] === me.seat && this.handIds[h.toAct] === me.id) view.legal = h.legal();
     return view;
@@ -511,6 +618,7 @@ export class PvpTable {
       buttonSeat: this.buttonSeat, deadline: this.deadline, betweenUntil: this.betweenUntil, lastResult: this.lastResult,
       forfeited: this.forfeited, totalBoughtIn: this.totalBoughtIn, version: this.version, now: this.now,
       timing: this.timing, summaries: Object.fromEntries(this.summaries),
+      pending: this.pending, botSeq: this.botSeq, botActAt: this.botActAt,
       hand: h ? {
         stacks: h.startStacks.slice(), button: h.button, deck: h.deckOrder.slice(),
         actions: h.log.filter(a => !a.type.startsWith('post')).map(a => (a.type === 'bet' || a.type === 'raise' ? { type: a.type, to: a.to } : { type: a.type })),
@@ -528,6 +636,7 @@ export class PvpTable {
     t.deadline = s.deadline; t.betweenUntil = s.betweenUntil; t.lastResult = s.lastResult;
     t.forfeited = s.forfeited; t.totalBoughtIn = s.totalBoughtIn; t.version = s.version;
     t.summaries = new Map(Object.entries(s.summaries));
+    t.pending = s.pending ?? []; t.botSeq = s.botSeq ?? 0; t.botActAt = s.botActAt ?? null;
     if (s.hand) {
       const h = new Hand({ stacks: s.hand.stacks, button: s.hand.button, sb: PVP_SB, bb: PVP_BB, ante: 0, deck: s.hand.deck });
       for (const a of s.hand.actions) {
@@ -553,20 +662,41 @@ export class PvpTable {
     p.stack = 0;
     this.seats[p.seat] = null;
     if (this.hostId === p.id) {
-      const next = this.players.filter(x => !x.leaving).sort((a, b) => a.joinedAt - b.joinedAt || a.seat - b.seat)[0];
+      const next = this.players.filter(x => !x.leaving && !x.bot).sort((a, b) => a.joinedAt - b.joinedAt || a.seat - b.seat)[0];
       this.hostId = next ? next.id : null;
     }
     if (this.players.length === 0) { this.started = false; this.paused = false; }
   }
 
+  /** Queued joiners take the seats freed by bots. */
+  private seatPending(now: number) {
+    while (this.pending.length && !this.isFull) {
+      const q = this.pending.shift()!;
+      this.seatPlayer(q.id, q.name, q.seat, now);
+    }
+  }
+
+  private botTurn() {
+    const h = this.hand!;
+    const i = h.toAct;
+    const p = this.seats[this.handSeats[i]];
+    this.botActAt = null;
+    if (!p?.bot || p.id !== this.handIds[i]) { this.settle(false); return; }
+    let a: Action;
+    try { a = botAction(h, i, p.bot.profile, seededRandInt(this.randInt(0x100000000))); }
+    catch { a = { type: 'fold' }; }
+    try { h.act(a); } catch { h.act({ type: 'fold' }); }
+    this.settle(true);
+  }
+
   private maybeStartWaiting(now: number) {
     this.now = now;
-    if (this.phase === 'waiting' && this.started && !this.paused && this.players.filter(p => this.canBeDealt(p)).length >= 2) this.startHand();
+    if (this.phase === 'waiting' && this.started && !this.paused && this.canDeal()) this.startHand();
   }
 
   private startHand() {
     const dealt = this.players.filter(p => this.canBeDealt(p)).sort((a, b) => a.seat - b.seat);
-    if (dealt.length < 2) { this.phase = 'waiting'; this.touch(); return; }
+    if (!this.canDeal()) { this.phase = 'waiting'; this.touch(); return; }
     // button: first dealt seat clockwise after the previous button (random at the first hand)
     let btn: PvpPlayer;
     if (this.buttonSeat < 0) btn = dealt[this.randInt(dealt.length)];
@@ -602,8 +732,13 @@ export class PvpTable {
       if (!gone) break;
       h.act({ type: 'fold' });
     }
-    if (h.finished) { this.finishHand(); return; }
-    if (resetClock || h.toAct !== before || this.deadline === null) this.deadline = this.now + this.timing.actionMs;
+    if (h.finished) { this.botActAt = null; this.finishHand(); return; }
+    if (resetClock || h.toAct !== before || this.deadline === null) {
+      this.deadline = this.now + this.timing.actionMs;
+      const actor = this.seats[this.handSeats[h.toAct]];
+      const { botMinMs: lo, botMaxMs: hi } = this.timing;
+      this.botActAt = actor?.bot ? this.now + lo + (hi > lo ? this.randInt(hi - lo + 1) : 0) : null;
+    }
     this.touch();
   }
 
@@ -643,7 +778,7 @@ export class PvpTable {
     const actions = h.log.filter(a => !a.type.startsWith('post')).map(a => (a.type === 'bet' || a.type === 'raise' ? { seat: a.seat, type: a.type, to: a.to } : { seat: a.seat, type: a.type }));
     this.handSeats.forEach((seat, i) => {
       const p = this.seats[seat];
-      if (!p || p.id !== this.handIds[i] || p.leaving) return;
+      if (!p || p.id !== this.handIds[i] || p.leaving || p.bot) return;
       const known: Record<number, Card[]> = { [i]: h.hole[i].slice() };
       shownIdx.forEach(j => { known[j] = h.hole[j].slice(); });
       const list = this.summaries.get(p.id) ?? [];
@@ -656,9 +791,10 @@ export class PvpTable {
     });
     // remove leavers, auto top-up
     for (const p of this.players) {
-      if (p.leaving) { this.removePlayer(p); continue; }
+      if (p.leaving || p.yielding) { this.removePlayer(p); continue; }
       if (p.stack === 0 && p.autoTopup) { p.stack = PVP_STACK; p.buyIns++; this.totalBoughtIn += PVP_STACK; }
     }
+    this.seatPending(this.now);
     this.phase = 'between';
     this.betweenUntil = this.now + (wentToShowdown ? this.timing.showdownMs : this.timing.nextHandMs);
     this.touch();

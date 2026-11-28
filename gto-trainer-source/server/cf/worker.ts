@@ -15,6 +15,10 @@ import { DurableObject } from 'cloudflare:workers';
 import { Room, type RoomIO, type RoomSnapshot } from '../../src/pvp/room';
 import { newRoomCode, normalizeRoomCode, CLOSE, type ServerMsg } from '../../src/pvp/protocol';
 import { cryptoRandomInt } from '../../src/engine/cards';
+import { warmBots } from '../../src/pvp/bots';
+
+// build the bots' preflop tables while the isolate starts, not inside a 10 ms request
+warmBots();
 
 export interface Env {
   ROOMS: DurableObjectNamespace<RoomDO>;
@@ -81,7 +85,7 @@ export class RoomDO extends DurableObject<Env> {
 
   private options() {
     return this.env.FAST === '1'
-      ? { timing: { nextHandMs: 30, showdownMs: 30 }, rateLimitPerSec: 1000 }
+      ? { timing: { nextHandMs: 30, showdownMs: 30, botMinMs: 20, botMaxMs: 40 }, rateLimitPerSec: 1000 }
       : {};
   }
 
