@@ -24,3 +24,14 @@ export function nodeStrategyFor(n: PFNode, combo: number): number[] | null {
   for (let i = 0; i < n.combos.length; i++) if (n.combos[i] === combo) return n.strategy.map(s => s[i]);
   return null;
 }
+
+/**
+ * Solve within a time budget, keeping a slice of it to measure convergence
+ * (exploitability as a share of the pot; turn solves: at the turn decisions only).
+ */
+export function solveAndMeasure(s: PostflopSolver, timeMs: number, maxIters: number): number {
+  const turn = s.spot.board.length === 4;
+  const reserve = turn ? (s.tree.name === 'full' ? 0.15 : 0.06) : 0.03;
+  s.solve({ maxIters, timeMs: Math.max(50, timeMs * (1 - reserve)) });
+  return s.exploitabilityPot({ turnOnly: turn });
+}

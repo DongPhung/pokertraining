@@ -7,38 +7,49 @@ Game poker HTML5 NLH 6-max, PvE với bot GTO + trainer, dùng luyện cá nhân
 - Plan cash: https://claude.ai/artifact/QZBU9HPofaA1UFGJS2RJYc
 - Plan cải thiện UI bàn chơi (U1–U5, đã xong 28/11/2026): https://claude.ai/artifact/VohkGqKfEoPcLjFf2bCinP
 
-Cập nhật 28/11/2026: cả 6 giai đoạn của tournament xong, cash C1–C5 xong, plan UI U1–U5 xong. 35 unit test pass. Việc còn lại là các giới hạn ở cuối file.
+Cập nhật 28/11/2026: cả 6 giai đoạn của tournament xong, cash C1–C5 xong, plan UI U1–U5 xong, session S3 (cây cược turn/river nhiều size) xong. 44 unit test pass. Việc còn lại là các giới hạn ở cuối file và các session trong `KE-HOACH.md`.
 
-## File trong folder này
-- `gto-trainer-source.zip` — mã nguồn đầy đủ (59 file). Giải nén, chạy `npm install` rồi `npm test` / `npm run build` / `npm run build:pwa`. Đã kiểm tra 28/11/2026: build lại ra file giống hệt hai bản dưới.
-- `gto-trainer.html` — bản 1 file (~440 KB), mở thẳng trên máy, chơi offline.
-- `gto-trainer-pwa.zip` — bản PWA (nội dung `dist-pwa/`), đưa lên host https (Netlify, GitHub Pages) để cài như app.
+## File trong repo
+- `gto-trainer-source/` — mã nguồn. Chạy `npm install` rồi `npm test` / `npm run build` / `npm run build:pwa`.
+- `gto-trainer.html` — bản 1 file (~450 KB), mở thẳng trên máy, chơi offline.
+- `gto-trainer-pwa/` — bản PWA (nội dung `dist-pwa/`), đưa lên host https (Netlify, GitHub Pages) để cài như app.
 
 ## Đã có
 - Engine NLH: evaluator 7 lá, BB ante, min-raise, all-in thiếu, side pot, tournament + payout 40/25/15/10/6/4%; bàn cash 6-max (top-up, HUD, all-in EV).
 - Tournament preflop: push/fold Nash có ICM (≤15bb); preflop solver ICM 15–50bb.
 - Cash preflop: solver cây open / 3bet / 4bet / 5bet all-in, chip EV, giải offline cho 50/100/200bb (src/gto/cashData.ts, tạo bằng scripts/genCash.ts).
 - Postflop: solver DCFR turn + river khi pot còn 2 người (ICM ở giải, chip EV ở cash); flop dùng policy theo equity + cập nhật range Bayes; pot nhiều người dùng heuristic.
+- Cây cược turn/river (S3): hai cây trong `postflopSolver.ts` (`TREE_FULL`, `TREE_COMPACT`).
+  - Đầy đủ: turn OOP lead 33/75%, IP sau check 33/75/125%; raise đầu tiên 2.5x hoặc all-in, raise sau đó chỉ all-in. Size ≥ 70% stack còn lại bị bỏ (chỉ còn all-in), size gần nhau trong 12% bị gộp.
+  - Gọn: turn 66% / all-in như cũ.
+  - Trong lời giải turn, river dùng cây nhỏ (đầy đủ: 75% / all-in; gọn: 60% / all-in). Khi lá river ra, river được **giải lại** với cây river đầy đủ (OOP và IP 33/75/125%, raise 2.5x), range lấy từ lời giải turn, pot và stack thật (~250 ms).
+  - Cây đầy đủ lấy mẫu 4 lá river mỗi vòng lặp (public chance sampling), 200 combo, ngân sách 2,6 giây; cây gọn giải đủ, 220 combo, 2,2 giây.
+  - Mỗi lời giải báo độ hội tụ: độ lệch Nash tính bằng % pot (turn: chỉ tính ở các quyết định turn), hiện trong ghi chú của trainer.
+- ⚙ Cài đặt → "Cây cược turn/river": Tự động / Gọn / Đầy đủ. Tự động đo máy một lần (bài giải mẫu `runBench`, lưu localStorage `gtoft.v1.speed`): ≤ 190 ms dùng cây đầy đủ, chậm hơn dùng cây gọn. Có nút "Đo lại".
+- Đo trên máy chủ Xeon 2.1 GHz (Node): bài mẫu 120–160 ms. Cây đầy đủ: SRP 100bb ~190–250 vòng lặp, lệch ~3–4% pot ở turn; pot 3bet ~0,9%. Cây gọn: ~1–1,2% / 0,7%. River giải lại: 300 vòng lặp trong ~250 ms, lệch ~0,1% pot. Chưa đo trên điện thoại thật.
 - Kiểu bot cash: GTO, Nit, Calling station, Maniac; khai thác preflop tính bằng node-lock, postflop là gợi ý theo quy tắc.
-- Trainer: chấm theo EV mất ($ ở giải, bb ở cash), bảng range 13×13 nhiều màu, gợi ý.
+- Trainer: chấm theo EV mất ($ ở giải, bb ở cash), bảng range 13×13 nhiều màu, gợi ý. Ở turn/river HU: size của bạn được chấm theo size gần nhất trong cây (có ghi chú khi khác), bảng chọn size hiện đúng các size trong cây.
 - Tab Luyện (8 dạng spot), Xem lại (lịch sử 120 ván, phát lại, thống kê theo loại tình huống, lỗi tốn nhất), Cash (bb/100, biểu đồ + all-in EV, HUD, mô phỏng bot đấu bot). Dữ liệu lưu localStorage.
 - Giao diện mobile (giai đoạn 6): thanh hành động cố định ở đáy, bảng chọn size khi raise, bố cục ngang, mục Cài đặt ⚙ (trainer, tốc độ, tự sang ván, bb/chip, bộ bài 4 màu, tua nhanh khi fold, rung, tô màu vị trí, hiệu ứng hành động), hiệu ứng chia bài.
 - Bàn chơi (plan UI): biến thiết kế trong style.css (--act-*, --pos-*, --fs-*); chip cược trên nỉ ở toạ độ cố định mỗi ghế (CHIP_POS trong main.ts), trượt vào pot khi hết vòng (actThen); nhãn hành động màu theo loại, bật ra khi mới (S.seenActs), ghế của bạn không có nhãn; token vị trí tròn có màu, nút D trên nỉ (DEALER_POS).
-- PWA: `npm run build:pwa` ra dist-pwa/ (manifest, icon, service worker cache toàn bộ app, chơi offline). Cần host https để cài (Netlify Drop / GitHub Pages, xem README). `npm run build` vẫn ra bản 1 file HTML (~440 KB).
-- Kiểm tra bot đấu bot 5.000 ván: GTO thắng Nit +24, Station +26, Maniac +115 bb/100.
+- PWA: `npm run build:pwa` ra dist-pwa/ (manifest, icon, service worker cache toàn bộ app, chơi offline). Cần host https để cài (Netlify Drop / GitHub Pages, xem README). `npm run build` vẫn ra bản 1 file HTML (~450 KB).
+- Kiểm tra bot đấu bot (bàn GTO, Nit, Station, Maniac, GTO, GTO; 100bb; số liệu là bb/100 theo all-in EV, trung bình 3 ghế GTO trừ ghế kiểu bot):
+  - Trước S3, đường nhanh không dùng solver, 5.000 ván: GTO thắng Nit +24, Station +26, Maniac +115.
+  - Sau S3, có solver turn/river cây đầy đủ (`tests/simSolver.test.ts`, 2 × 2.500 ván, 2.266 lần giải): GTO hơn Nit +22, Station +190, Maniac +354. Kết quả thật: +6, +167, +309. Khoảng cách với Nit nằm trong mức nhiễu của 5.000 ván.
+  - Cùng hai seed chạy đường nhanh (không solver): Nit −3, Station +72, Maniac +252. Solver turn/river làm GTO đánh tốt hơn rõ rệt.
 
 ## Mã nguồn (TypeScript + Vite)
 - src/engine: cards, evaluator, game (Hand), tournament, cash
 - src/gto: equity 169×169, icm, pushfold, preflop, cashPreflop + cashData, postflopSolver, combos, solverWorker/solverClient
 - src/bot: advisor, cashAdvisor, profiles, handModel
 - src/trainer: trainer, records (lịch sử, thống kê, cài đặt, phiên cash)
-- src/sim: cashSim (bot đấu bot)
+- src/sim: cashSim (bot đấu bot; `simulateCashSolver` dùng solver turn/river như bàn thật)
 - src/ui: main.ts, style.css
 - pwa-public: manifest + icon; scripts/makeSW.mjs sinh service worker sau build; scripts/makeIcons.py vẽ icon
 
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.
-- Postflop: chưa có solver flop; cây cược rút gọn (turn 66%, river 60%, raise chỉ all-in); size lạ quy về size gần nhất.
+- Postflop: chưa có solver flop. Cây đầy đủ ở turn hội tụ kém hơn cây gọn trong cùng thời gian (~3–4% pot so với ~1%); river trong lời giải turn chỉ có 1 size (được giải lại khi tới river). Raise sau raise chỉ có all-in. Size lạ quy về size gần nhất. Tốc độ trên điện thoại chưa đo thực tế (xem số đo trong ⚙).
 - Khai thác postflop chưa node-lock, chỉ là gợi ý theo kiểu bot.
 - Bot trong tab Luyện cầm bài ngẫu nhiên nên không lật bài sau khi trả lời.
 - Dữ liệu chỉ nằm trong trình duyệt của từng máy (bản PWA và bản 1 file tách riêng), chưa có xuất/nhập.

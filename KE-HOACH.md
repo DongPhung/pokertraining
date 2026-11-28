@@ -6,10 +6,13 @@ Thứ tự sắp theo nguyên tắc: **việc nhỏ mà giúp luyện ngay thì 
 
 ## Cách bắt đầu mỗi session
 
-1. Mở chat trong Project "Poker", đưa folder `G:\Claude Projects\Poker` vào, nói số session muốn làm (ví dụ "làm S2").
-2. Claude giải nén `gto-trainer-source.zip`, chạy `npm install` và `npm test` để chắc đang có đúng 35 test pass (hoặc số test của lần gần nhất) trước khi sửa.
-3. Cuối session: `npm test`, `npm run typecheck`, `npm run build`, `npm run build:pwa`. Ghi đè 3 file trong folder (source zip, html, pwa zip), cập nhật `TRANG-THAI.md` và tài liệu trạng thái trong Project, đánh dấu session đã xong ở file này.
-4. Nếu game đã lên Netlify: kéo `gto-trainer-pwa.zip` mới vào trang quản lý site để cập nhật.
+Nguồn chính là repo GitHub công khai https://github.com/youngmsg5/pokertraining (không cần máy tính của user bật). Bố cục repo: `gto-trainer-source/` (mã nguồn), `gto-trainer-pwa/` (bản PWA đã build), `gto-trainer.html` (bản 1 file), `TRANG-THAI.md`, `KE-HOACH.md`.
+
+1. Mở chat trong Project "Poker", nói số session muốn làm (ví dụ "làm S2").
+2. Claude clone repo, vào `gto-trainer-source/`, chạy `npm install` và `npm test` để chắc đang có đúng 44 test pass (hoặc số test của lần gần nhất) trước khi sửa.
+3. Cuối session: `npm test`, `npm run typecheck`, `npm run build`, `npm run build:pwa`. Cập nhật mã nguồn, chép `dist/index.html` thành `gto-trainer.html` và nội dung `dist-pwa/` vào `gto-trainer-pwa/`, cập nhật `TRANG-THAI.md` và tài liệu trạng thái trong Project, đánh dấu session đã xong ở file này.
+4. Đưa thay đổi lên repo: nếu Claude đẩy được thì đẩy thẳng lên `main` (hoặc một nhánh nếu user muốn xem trước); nếu bị từ chối (403) thì gửi file cho user tải lên tay. Ở S3 (28/11/2026) việc đẩy bị từ chối vì repo chưa nằm trong quyền GitHub của session: muốn Claude tự đẩy thì cấp quyền ghi repo cho Claude (GitHub app / nguồn của session) trước khi bắt đầu.
+5. Nếu game đã lên Netlify hoặc GitHub Pages: cập nhật bản PWA ở đó.
 
 ---
 
@@ -52,6 +55,15 @@ Thứ tự sắp theo nguyên tắc: **việc nhỏ mà giúp luyện ngay thì 
 **Xong khi:** test hội tụ của `postflopSolver` vẫn pass với cây mới; một spot turn trung bình giải xong trong thời gian chấp nhận được trên điện thoại (đặt mục tiêu khoảng 2–3 giây, chốt sau khi đo); bot đấu bot 5.000 ván GTO vẫn thắng ba kiểu bot.
 
 **Rủi ro:** điện thoại cũ chậm. Phương án dự phòng: mặc định cây nhỏ, thêm lựa chọn "cây đầy đủ" trong ⚙.
+
+**Đã xong 28/11/2026.** Kết quả:
+- Cây đầy đủ: turn OOP lead 33/75%, IP 33/75/125%; river 33/75/125% cho cả hai; raise 2.5x hoặc all-in. Bỏ size ≥ 70% stack còn lại.
+- Cách giữ tốc độ: trong lời giải turn, river chỉ có 75% / all-in và mỗi vòng lặp lấy mẫu 4 lá river. Khi river ra thì giải lại river với cây đầy đủ, dùng range từ lời giải turn và pot/stack thật.
+- ⚙ "Cây cược turn/river": Tự động (đo máy, ≤ 190 ms dùng cây đầy đủ) / Gọn / Đầy đủ. Trainer báo độ lệch Nash (% pot) của mỗi lời giải.
+- Trainer chấm theo size gần nhất; bảng chọn size hiện size trong cây.
+- Test: 44 pass (9 test mới trong `tests/betTree.test.ts`). Test hội tụ cũ vẫn pass với cây mới.
+- Bot đấu bot có solver, 5.000 ván: GTO hơn Nit +22, Station +190, Maniac +354 bb/100 (all-in EV). Với Nit, khoảng cách nằm trong mức nhiễu.
+- Còn mở: chưa đo trên điện thoại thật. Số đo của máy hiện trong ⚙. Nếu máy nhanh mà vẫn thấy chậm thì chỉnh `FULL_TREE_MAX_BENCH_MS` và `TURN_PARAMS` trong `src/bot/handModel.ts`.
 
 ---
 
@@ -112,7 +124,7 @@ Cần chốt hướng ở đầu session:
 |---|---|---|---|
 | S1 | Xuất/nhập dữ liệu, sửa 360px, lên Netlify | Nhỏ | Chưa làm |
 | S2 | Bài thật trong tab Luyện, luyện lại lỗi | Vừa | Chưa làm |
-| S3 | Nhiều size postflop turn/river | Vừa–nặng | Chưa làm |
+| S3 | Nhiều size postflop turn/river | Vừa–nặng | Xong 28/11/2026 |
 | S4 | Solver flop | Nặng | Chưa làm |
 | S5 | Preflop nhiều người | Nặng | Chưa làm |
 | S6 | Node-lock khai thác postflop | Vừa | Chưa làm |

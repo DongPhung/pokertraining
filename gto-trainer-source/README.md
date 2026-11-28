@@ -5,12 +5,14 @@ NLH 6-max, PvE với bot GTO + trainer. Hai chế độ: final table tournament 
 ```bash
 npm install
 npm run dev        # chạy thử
-npm test           # 35 unit test
+npm test           # 44 unit test (2 mô phỏng dài bị bỏ qua, xem dưới)
 npm run build      # ra dist/index.html (1 file, mở trực tiếp trên điện thoại/PC)
 npm run build:pwa  # ra thư mục dist-pwa/ (bản cài được như app, chơi offline)
 npx tsx scripts/genEquity.ts 12000   # tạo lại bảng equity 169x169
 npx tsx scripts/genCash.ts           # giải lại range preflop cash 50/100/200bb
 python3 scripts/makeIcons.py         # vẽ lại icon app (pwa-public/)
+npx tsx scripts/benchSolver.ts       # đo tốc độ / độ hội tụ solver turn + river với ngân sách trong game
+SIM_HANDS=2500 SIM_SEED=1 SIM_OUT=sim.txt npx vitest run tests/simSolver.test.ts   # bot đấu bot có solver turn/river (~30 phút)
 ```
 
 Cấu trúc: `src/engine` (luật, evaluator, tournament) · `src/gto` (equity, ICM, solver push/fold, preflop solver, postflop solver turn+river, Web Worker) ·

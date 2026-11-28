@@ -1,6 +1,7 @@
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet } from '../engine/cash';
 import { advise, sampleAction, type AdvisorCtx } from '../bot/advisor';
 import { profilePostflop, type Profile } from '../bot/profiles';
+import { HandModel } from '../bot/handModel';
 
 export interface SimResult {
   hands: number;
@@ -33,6 +34,43 @@ export function simulateCash(profiles: Profile[], hands: number, depthBB = 100, 
   }
   return {
     hands,
+    seats: profiles.map((p, i) => {
+      const l = hudLine(t.seats[i].hud);
+      return { profile: p, bb100: (t.netBB(i) / hands) * 100, ev100: (evNet[i] / CASH_BB / hands) * 100, vpip: l.vpip, pfr: l.pfr, threeBet: l.threeBet, af: l.af };
+    }),
+  };
+}
+
+/**
+ * Same simulation, but heads-up pots on the turn/river are played by the postflop solver (HandModel),
+ * like at the real table. Much slower (one turn solve + one river re-solve per HU pot).
+ */
+export async function simulateCashSolver(profiles: Profile[], hands: number, depthBB = 100, rng: () => number = Math.random,
+  onProgress?: (done: number, solves: number) => void): Promise<SimResult & { solves: number }> {
+  const names = profiles.map((p, i) => `${p}${i}`);
+  const t = new CashTable({ names, profiles, depthBB, rng });
+  const evNet = profiles.map(() => 0);
+  let solves = 0;
+  for (let n = 0; n < hands; n++) {
+    const h = t.startHand();
+    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 } };
+    const m = new HandModel(h, ctx);
+    while (!h.finished) {
+      if (m.needsPrepare()) { await m.prepare(); solves++; }
+      const seat = h.toAct;
+      let adv = (await m.advise(seat)) ?? advise(h, seat, ctx);
+      if (h.street > 0) adv = profilePostflop(adv, profiles[seat]);
+      const a = sampleAction(adv, rng).action;
+      await m.observe(seat, a);
+      h.act(a);
+    }
+    m.dispose();
+    for (let i = 0; i < profiles.length; i++) evNet[i] += allInAdjustedNet(h, i, rng, 300);
+    t.finishHand();
+    if (onProgress && n % 50 === 0) onProgress(n, solves);
+  }
+  return {
+    hands, solves,
     seats: profiles.map((p, i) => {
       const l = hudLine(t.seats[i].hud);
       return { profile: p, bb100: (t.netBB(i) / hands) * 100, ev100: (evNet[i] / CASH_BB / hands) * 100, vpip: l.vpip, pfr: l.pfr, threeBet: l.threeBet, af: l.af };

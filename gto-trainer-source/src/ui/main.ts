@@ -4,8 +4,8 @@ import { Hand, STREET_NAMES, type Action } from '../engine/game';
 import { CATEGORY_NAMES_VI, categoryOf } from '../engine/evaluator';
 import { Tournament, PAYOUTS, PRIZE_POOL, LEVELS } from '../engine/tournament';
 import { advise, sampleAction, regimeOf, type Advice, type GridLayer } from '../bot/advisor';
-import { prepareHand } from '../gto/solverClient';
-import { HandModel } from '../bot/handModel';
+import { prepareHand, deviceSpeed, knownDeviceSpeed, resetDeviceSpeed } from '../gto/solverClient';
+import { HandModel, setTreeMode, FULL_TREE_MAX_BENCH_MS, type TreeMode } from '../bot/handModel';
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats } from '../engine/cash';
 import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
 import { simulateCash } from '../sim/cashSim';
@@ -256,6 +256,11 @@ function step() {
       const a = await getAdvice(h, S.heroSeat);
       if (S.hand !== h || !S.waitingHero || h.log.length !== logLen) return;
       S.advice = a;
+      // solver spot: start the size picker on the tree size closest to the default
+      if (a.source === 'solver' && a.kind === 'postflop' && S.raiseTo === defaultRaise(h)) {
+        const tos = a.options.filter(o => (o.key === 'bet' || o.key === 'raise') && o.action.to).map(o => o.action.to!);
+        if (tos.length) S.raiseTo = tos.reduce((b, t) => (Math.abs(t - S.raiseTo) < Math.abs(b - S.raiseTo) ? t : b));
+      }
       render();
     }, 30);
     return;
@@ -886,6 +891,12 @@ function sizePresets(h: Hand): { label: string; to: number }[] {
     const opened = h.log.some(a => a.street === 0 && (a.type === 'raise' || a.type === 'bet'));
     if (!opened) for (const x of [2, 2.2, 2.5, 3]) list.push({ label: `${x}bb`, to: clampRaise(h, x * h.bb) });
     else for (const x of [2.2, 2.5, 3]) list.push({ label: `${x}x`, to: clampRaise(h, x * h.currentBet) });
+  } else if (S.advice && S.advice.source === 'solver' && S.advice.kind === 'postflop') {
+    // heads-up turn/river: offer exactly the sizes in the solver's bet tree
+    for (const o of S.advice.options) {
+      if ((o.key !== 'bet' && o.key !== 'raise') || !o.action.to) continue;
+      list.push({ label: o.label.replace(/^(Bet|Raise) /, ''), to: o.action.to });
+    }
   } else {
     for (const [lab, f] of [['⅓', 1 / 3], ['½', 0.5], ['¾', 0.75], ['Pot', 1]] as [string, number][]) list.push({ label: lab, to: clampRaise(h, potFraction(h, f)) });
   }
@@ -1098,12 +1109,21 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Tốc độ bot</span>${sel('speed', [['slow', 'Chậm'], ['normal', 'Thường'], ['fast', 'Nhanh']], st.speed)}</div>
       <div class="cfg-row"><span>Sang ván mới</span>${sel('autoNext', [[0, 'Bấm tay'], [2, 'Tự động sau 2 giây'], [4, 'Tự động sau 4 giây']], st.autoNext)}</div>
       <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
+      <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>
+      <div class="note">${treeNote()}</div>
       <div class="cfg-row"><span>Hiển thị</span><div class="cfg-kinds">${ck('fourColor', st.fourColor, 'Bộ bài 4 màu')}${ck('ffFold', st.ffFold, 'Tua nhanh khi bạn đã fold')}${ck('vibrate', st.vibrate, 'Rung khi tới lượt (điện thoại)')}${ck('posColor', st.posColor, 'Tô màu vị trí')}${ck('actionFx', st.actionFx, 'Hiệu ứng hành động')}</div></div>
     </div>
     <div style="display:grid;gap:8px;margin-top:6px">${install}</div>
     <div class="note">Phím tắt trên máy tính: F fold · C check/call · R raise · ← → khi xem lại ván.</div>
     <button class="btn" data-act="settings-close">Đóng</button>
   </div></div>`;
+}
+
+function treeNote(): string {
+  const ms = knownDeviceSpeed();
+  const speed = ms === null ? 'Chưa đo tốc độ máy' : `Máy này giải bài đo mẫu mất ${ms} ms (≤ ${FULL_TREE_MAX_BENCH_MS} ms thì Tự động dùng cây đầy đủ)`;
+  const auto = ms === null ? '' : ms <= FULL_TREE_MAX_BENCH_MS ? ' → đang dùng cây đầy đủ' : ' → đang dùng cây gọn';
+  return `Cây đầy đủ cho bot và trainer nhiều size hơn nhưng cần máy nhanh (giải turn ~2,6 giây). River luôn được giải lại với 33/75/125% và raise 2.5x. ${speed}${S.set.tree === 'auto' ? auto : ''}. <a href="#" data-act="rebench">Đo lại</a>`;
 }
 
 /** Keep page content clear of the fixed action dock on small screens. */
@@ -1262,6 +1282,7 @@ app.addEventListener('click', e => {
     case 'next-drill': newDrill(); break;
     case 'toggle-trainer': S.set.trainer = !S.set.trainer; saveSettings(S.set); render(); break;
     case 'settings': S.settingsOpen = true; render(); break;
+    case 'rebench': e.preventDefault(); resetDeviceSpeed(); deviceSpeed().then(() => render()); render(); break;
     case 'settings-close': S.settingsOpen = false; render(); break;
     case 'install': doInstall(); break;
     case 'sizing-open': S.sizingOpen = true; render(); break;
@@ -1279,6 +1300,7 @@ app.addEventListener('change', e => {
     else st[k] = el.value;
     S.set = st as unknown as Settings;
     saveSettings(S.set);
+    if (k === 'tree') applyTree();
     render();
     return;
   }
@@ -1323,5 +1345,12 @@ document.addEventListener('keydown', e => {
 if (import.meta.env.MODE === 'pwa' && 'serviceWorker' in navigator && location.protocol.startsWith('http') && window.top === window) {
   window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* offline cache unavailable */ }); });
 }
+
+function applyTree() {
+  setTreeMode(S.set.tree as TreeMode);
+  // measure the device once in the background so the first turn solve doesn't wait for it
+  if (S.set.tree === 'auto' && knownDeviceSpeed() === null) setTimeout(() => { deviceSpeed().then(() => { if (S.settingsOpen) render(); }); }, 1500);
+}
+applyTree();
 
 newTournament();

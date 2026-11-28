@@ -51,7 +51,7 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
   const handName = className(advice.handClass);
   const position = h.positionNames()[seat];
   const base = { handNo, street: h.street, handName, position, advice };
-  const chosenOpt = advice.options.find(o => o.key === key)
+  const chosenOpt = closestOption(h, seat, a, key, advice)
     // a call that puts us all-in is the same as the "call" option in push/fold spots
     ?? (key === 'allin' ? advice.options.find(o => o.key === 'call') : undefined);
   const chosenLabel = chosenOpt?.label ?? labelOf(key);
@@ -80,8 +80,15 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
     else grade = 'big';
     const title = grade === 'good' ? (advice.exact ? GRADE_TEXT.good : 'Khớp solver') : `${GRADE_TEXT[grade]}: mất ${fmtU(loss)}`;
     let sizeNote = '';
-    if (key === 'raise' && chosenOpt.action.to && a.to && Math.abs(a.to - chosenOpt.action.to) > 0.3 * h.bb) {
-      sizeNote = ` Size bạn chọn khác mô hình (${(chosenOpt.action.to / h.bb).toFixed(1)}bb), EV tính theo size mô hình.`;
+    if ((key === 'raise' || key === 'bet') && chosenOpt.action.to && a.to) {
+      const L = h.legal();
+      const mine = Math.min(L.maxTo, Math.max(L.minTo, a.to)), model = chosenOpt.action.to;
+      const sizes = advice.options.filter(o => o.key === key).length;
+      if (Math.abs(mine - model) > Math.max(0.3 * h.bb, 0.08 * model)) {
+        sizeNote = sizes > 1
+          ? ` Size bạn chọn (${(mine / h.bb).toFixed(1)}bb) không có trong cây, chấm theo size gần nhất: ${chosenOpt.label} (${(model / h.bb).toFixed(1)}bb).`
+          : ` Size bạn chọn khác mô hình (${(model / h.bb).toFixed(1)}bb), EV tính theo size mô hình.`;
+      }
     }
     return {
       ...base, chosen: chosenLabel, grade, evLoss: loss, title,
@@ -95,6 +102,21 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
     title: agrees ? 'Khớp bot ước lượng' : 'Khác bot ước lượng',
     detail: `${advice.note}. Bot: ${strat}. (Chưa có solver cho tình huống này nên không chấm điểm.)`,
   };
+}
+
+/** The advice option an action maps to; among several sizes of the same kind, the closest one (by chips added). */
+export function closestOption(h: Hand, seat: number, a: Action, key: string, advice: Advice): Advice['options'][number] | undefined {
+  const same = advice.options.filter(o => o.key === key);
+  if (same.length <= 1 || (key !== 'bet' && key !== 'raise')) return same[0];
+  const L = h.legal();
+  const base = h.streetBet[seat];
+  const mine = Math.min(L.maxTo, Math.max(L.minTo, a.to ?? L.minTo)) - base;
+  let best = same[0], bd = Infinity;
+  for (const o of same) {
+    const d = Math.abs(Math.log(((o.action.to ?? 0) - base + 1) / (mine + 1)));
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best;
 }
 
 function labelOf(key: string): string {

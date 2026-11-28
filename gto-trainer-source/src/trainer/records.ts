@@ -223,7 +223,8 @@ export interface Settings {
   ffFold: boolean; // speed bots up once the hero has folded
   posColor: boolean; // coloured position tokens
   actionFx: boolean; // action label pop + chips sliding into the pot
+  tree: 'auto' | 'compact' | 'full'; // turn/river bet tree (auto: by device speed)
 }
-export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true };
+export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto' };
 export function loadSettings(): Settings { return { ...DEFAULT_SETTINGS, ...load<Partial<Settings>>(KEY_SET, {}) }; }
 export function saveSettings(s: Settings) { save(KEY_SET, s); }

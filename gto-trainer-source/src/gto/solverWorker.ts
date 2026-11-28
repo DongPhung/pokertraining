@@ -1,7 +1,7 @@
 import { PushFoldSolver } from './pushfold';
 import { PreflopSolver } from './preflop';
-import { PostflopSolver } from './postflopSolver';
-import { serializeNode } from './pfShared';
+import { PostflopSolver, runBench } from './postflopSolver';
+import { serializeNode, solveAndMeasure } from './pfShared';
 
 const solves = new Map<number, PostflopSolver>();
 
@@ -9,10 +9,21 @@ self.onmessage = (e: MessageEvent) => {
   const d = e.data;
   const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
   if (d.type === 'pf-solve') {
-    const s = new PostflopSolver(d.spot).solve({ maxIters: d.maxIters, timeMs: d.timeMs });
+    const s = new PostflopSolver(d.spot);
+    const conv = solveAndMeasure(s, d.timeMs, d.maxIters);
     solves.set(d.sid, s);
     if (solves.size > 3) solves.delete(solves.keys().next().value!);
-    post({ id: d.id, iterations: s.iterations });
+    post({ id: d.id, iterations: s.iterations, conv });
+    return;
+  }
+  if (d.type === 'pf-reach') {
+    const s = solves.get(d.sid);
+    post({ id: d.id, reach: s ? s.reaches(d.path) : null });
+    return;
+  }
+  if (d.type === 'pf-bench') {
+    runBench();
+    post({ id: d.id, ms: runBench() });
     return;
   }
   if (d.type === 'pf-query') {

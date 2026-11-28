@@ -3,8 +3,8 @@ import { neededSolves, PREFLOP_ITERS, PUSHFOLD_ITERS } from '../bot/advisor';
 import { hasPushFold, primePushFold, solvePushFold } from './pushfold';
 import { hasPreflop, primePreflop, solvePreflop } from './preflop';
 import SolverWorker from './solverWorker?worker&inline';
-import { PostflopSolver, type PFSpot, type PathStep } from './postflopSolver';
-import { serializeNode, type PFNode } from './pfShared';
+import { PostflopSolver, runBench, type PFSpot, type PathStep } from './postflopSolver';
+import { serializeNode, solveAndMeasure, type PFNode } from './pfShared';
 
 let worker: Worker | null = null;
 let failed = false;
@@ -65,16 +65,60 @@ function call(msg: Record<string, unknown>): Promise<any> {
   return new Promise(resolve => { pending.set(id, resolve); w.postMessage({ ...msg, id }); });
 }
 
-/** Solve a heads-up turn/river spot. Returns a solve id. */
-export async function pfSolve(spot: PFSpot, opts: { timeMs: number; maxIters: number }): Promise<{ sid: number; iterations: number }> {
+/** Solve a heads-up turn/river spot. Returns a solve id, iterations and convergence (exploitability / pot). */
+export async function pfSolve(spot: PFSpot, opts: { timeMs: number; maxIters: number }): Promise<{ sid: number; iterations: number; conv: number }> {
   const sid = nextSid++;
   const res = await call({ type: 'pf-solve', sid, spot, ...opts });
-  if (res && typeof res.iterations === 'number') return { sid, iterations: res.iterations };
+  if (res && typeof res.iterations === 'number') return { sid, iterations: res.iterations, conv: res.conv };
   await new Promise(r => setTimeout(r, 0));
-  const s = new PostflopSolver(spot).solve(opts);
+  const s = new PostflopSolver(spot);
+  const conv = solveAndMeasure(s, opts.timeMs, opts.maxIters);
   localSolves.set(sid, s);
   if (localSolves.size > 3) localSolves.delete(localSolves.keys().next().value!);
-  return { sid, iterations: s.iterations };
+  return { sid, iterations: s.iterations, conv };
+}
+
+/** Both players' reach (1326 weights each) at a path of a solve. */
+export async function pfReach(sid: number, path: PathStep[]): Promise<[Float64Array, Float64Array] | null> {
+  const local = localSolves.get(sid);
+  if (local) return local.reaches(path);
+  const res = await call({ type: 'pf-reach', sid, path });
+  return res ? res.reach : null;
+}
+
+// ---------------- device speed (for the "auto" bet tree) ----------------
+const SPEED_KEY = 'gtoft.v1.speed';
+let speedMs: number | null = null;
+let speedRun: Promise<number> | null = null;
+/** ms the benchmark solve takes on this device (cached for the session and in localStorage). */
+export function deviceSpeed(): Promise<number> {
+  if (speedMs !== null) return Promise.resolve(speedMs);
+  try {
+    const v = Number(globalThis.localStorage?.getItem(SPEED_KEY));
+    if (v > 0) { speedMs = v; return Promise.resolve(v); }
+  } catch { /* no storage */ }
+  if (!speedRun) {
+    speedRun = (async () => {
+      const res = await call({ type: 'pf-bench' });
+      let ms = res && typeof res.ms === 'number' ? res.ms : 0;
+      if (!ms) { runBench(); ms = runBench(); }
+      speedMs = ms;
+      try { globalThis.localStorage?.setItem(SPEED_KEY, String(ms)); } catch { /* ignore */ }
+      return ms;
+    })();
+  }
+  return speedRun;
+}
+export function knownDeviceSpeed(): number | null {
+  if (speedMs === null) {
+    try { const v = Number(globalThis.localStorage?.getItem(SPEED_KEY)); if (v > 0) speedMs = v; } catch { /* no storage */ }
+  }
+  return speedMs;
+}
+/** forget the stored speed (re-measured next time) */
+export function resetDeviceSpeed() {
+  speedMs = null; speedRun = null;
+  try { globalThis.localStorage?.removeItem(SPEED_KEY); } catch { /* ignore */ }
 }
 
 export async function pfQuery(sid: number, path: PathStep[], evCombos: number[]): Promise<PFNode | null> {
