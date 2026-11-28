@@ -7,7 +7,7 @@ import { CATEGORY_NAMES_VI, categoryOf } from '../engine/evaluator';
 import { Tournament, PAYOUTS, PRIZE_POOL, LEVELS } from '../engine/tournament';
 import { advise, sampleAction, regimeOf, type Advice, type GridLayer } from '../bot/advisor';
 import { prepareHand, deviceSpeed, knownDeviceSpeed, resetDeviceSpeed } from '../gto/solverClient';
-import { HandModel, setTreeMode, FULL_TREE_MAX_BENCH_MS, type TreeMode } from '../bot/handModel';
+import { HandModel, setTreeMode, setFlopMode, FULL_TREE_MAX_BENCH_MS, type TreeMode, type FlopMode } from '../bot/handModel';
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats } from '../engine/cash';
 import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
 import { simulateCash } from '../sim/cashSim';
@@ -833,7 +833,7 @@ function actionsHTML(): string {
       ${opts.map((o, i) => `<button class="btn ${cls(o.key)}" data-opt="${i}">${o.key === 'raise' ? 'Raise' : o.label}${o.key === 'raise' || o.key === 'allin' ? `<small>${bbFmt(o.action.to ?? 0)}</small>` : o.key === 'call' ? `<small>${bbFmt(h.legal().toCall)}</small>` : ''}</button>`).join('')}
     </div></div>`;
   }
-  if (S.solving) return `<div class="actions"><div class="waiting">${h.street >= 2 ? 'Đang giải turn/river (heads-up)…' : 'Đang giải các spot preflop của ván này…'}</div></div>`;
+  if (S.solving) return `<div class="actions"><div class="waiting">${h.street >= 2 ? 'Đang giải turn/river (heads-up)…' : h.street === 1 ? 'Đang giải flop (heads-up)…' : 'Đang giải các spot preflop của ván này…'}</div></div>`;
   if (S.handOver) {
     const over = S.mode === 'tour' && !!S.t?.isOver();
     return `<div class="actions"><button class="btn primary" data-act="next-hand">${over ? 'Xem kết quả' : 'Ván tiếp →'}${S.set.autoNext && !over ? `<small>tự sang sau ${S.set.autoNext} giây</small>` : ''}</button></div>`;
@@ -1103,6 +1103,8 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
       <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>
       <div class="note">${treeNote()}</div>
+      <div class="cfg-row"><span>Solver flop (pot 2 người)</span>${sel('flop', [['auto', 'Tự động: dữ liệu giải trước, không có thì giải lúc chơi'], ['book', 'Chỉ dữ liệu giải trước (không chờ)'], ['solve', 'Luôn giải lúc chơi'], ['off', 'Tắt (policy theo equity như cũ)']], st.flop)}</div>
+      <div class="note">Dữ liệu giải trước có cho cash 100bb (70–140bb): pot mở đơn CO/BTN, UTG/HJ, SB vs BB và pot 3bet (blind 3bet vs CO/BTN, 3bet có vị trí), trên 29 flop mẫu, chiến lược theo nhóm tay. Spot khác (giải đấu, stack khác, vị trí khác) được giải lúc chơi, chờ khoảng 3 giây. Trong lời giải flop, turn chỉ có 1 size và river không cược (tính theo equity); turn và river được giải lại đầy đủ khi lá ra.</div>
       <div class="cfg-row"><span>Hiển thị</span><div class="cfg-kinds">${ck('fourColor', st.fourColor, 'Bộ bài 4 màu')}${ck('ffFold', st.ffFold, 'Tua nhanh khi bạn đã fold')}${ck('vibrate', st.vibrate, 'Rung khi tới lượt (điện thoại)')}${ck('posColor', st.posColor, 'Tô màu vị trí')}${ck('actionFx', st.actionFx, 'Hiệu ứng hành động')}</div></div>
     </div>
     <div style="display:grid;gap:8px;margin-top:6px">${install}</div>
@@ -1295,6 +1297,7 @@ app.addEventListener('change', e => {
     S.set = st as unknown as Settings;
     saveSettings(S.set);
     if (k === 'tree') applyTree();
+    if (k === 'flop') setFlopMode(S.set.flop as FlopMode);
     render();
     return;
   }
@@ -1347,6 +1350,7 @@ function applyTree() {
   if (S.set.tree === 'auto' && knownDeviceSpeed() === null) setTimeout(() => { deviceSpeed().then(() => { if (S.settingsOpen) render(); }); }, 1500);
 }
 applyTree();
+setFlopMode((S.set.flop ?? 'auto') as FlopMode);
 
 initPvp({
   render: () => render(),

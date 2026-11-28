@@ -5,17 +5,20 @@ NLH 6-max, PvE với bot GTO + trainer. Hai chế độ: final table tournament 
 ```bash
 npm install
 npm run dev        # chạy thử
-npm test           # 44 unit test (2 mô phỏng dài bị bỏ qua, xem dưới)
+npm test           # 55 unit test, ~2 phút (2 mô phỏng dài bị bỏ qua, xem dưới)
 npm run build      # ra dist/index.html (1 file, mở trực tiếp trên điện thoại/PC)
 npm run build:pwa  # ra thư mục dist-pwa/ (bản cài được như app, chơi offline)
 npx tsx scripts/genEquity.ts 12000   # tạo lại bảng equity 169x169
 npx tsx scripts/genCash.ts           # giải lại range preflop cash 50/100/200bb
 python3 scripts/makeIcons.py         # vẽ lại icon app (pwa-public/)
 npx tsx scripts/benchSolver.ts       # đo tốc độ / độ hội tụ solver turn + river với ngân sách trong game
-SIM_HANDS=2500 SIM_SEED=1 SIM_OUT=sim.txt npx vitest run tests/simSolver.test.ts   # bot đấu bot có solver turn/river (~30 phút)
+npx tsx scripts/benchFlop.ts 3000 150 3 full   # đo lời giải flop lúc chơi (ms, combo, lá turn mỗi vòng lặp, cây)
+npx tsx scripts/genFlop.ts all 0 28 30 300     # giải lại dữ liệu flop (5 spot × 29 flop, 30 giây/lời giải, ~80 phút 1 nhân)
+npx tsx scripts/packFlop.ts                    # đóng gói scripts/flop-raw/ thành src/gto/flopData.ts
+SIM_HANDS=2500 SIM_SEED=1 SIM_OUT=sim.txt npx vitest run tests/simSolver.test.ts   # bot đấu bot có solver flop/turn/river (~1 giờ)
 ```
 
-Cấu trúc: `src/engine` (luật, evaluator, tournament) · `src/gto` (equity, ICM, solver push/fold, preflop solver, postflop solver turn+river, Web Worker) ·
+Cấu trúc: `src/engine` (luật, evaluator, tournament) · `src/gto` (equity, ICM, solver push/fold, preflop solver, postflop solver flop+turn+river, dữ liệu flop giải trước, Web Worker) ·
 `src/bot/advisor.ts` (chiến lược bot + gợi ý) · `src/trainer` (chấm điểm) · `src/ui` (giao diện).
 
 ## Cài lên điện thoại (PWA)
