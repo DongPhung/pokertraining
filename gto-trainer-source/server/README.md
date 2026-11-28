@@ -56,6 +56,8 @@ Hoặc không cần dòng lệnh — nối GitHub ngay trên trang Cloudflare (W
 3. Sau khi tạo: Settings → Build → Branch control → Production branch = `pvp`.
 4. Mỗi lần push lên `pvp`, Cloudflare tự build và deploy. Kiểm tra: `https://poker-pvp.<tên-tài-khoản>.workers.dev/health` trả về `ok`.
 
+Worker phục vụ luôn bản PWA đã build trong repo (`gto-trainer-pwa/`, khai báo `[assets]` trong `wrangler.toml`), nên `https://poker-pvp.<tên-tài-khoản>.workers.dev` vừa là app vừa là server: gửi link đó (hoặc link mời `?room=…`) là bạn bè vào chơi được. Nhớ build lại và commit `gto-trainer-pwa/` khi đổi giao diện.
+
 Durable Object lưu trạng thái phòng vào storage riêng của nó sau mỗi sự kiện (vì object có thể ngủ giữa hai tin nhắn) và xoá sạch bằng `deleteAll()` khi phòng đóng.
 
 ## Thử app với server trên máy

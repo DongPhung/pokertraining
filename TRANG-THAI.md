@@ -77,6 +77,7 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - Kiểm thử bằng Chrome headless (Playwright): 8 người trên màn 360px, màn ngang 800×360, máy tính 1280×820, người thứ 9 bị từ chối, rớt mạng rồi nối lại đúng ghế, showdown, kick, chấm báo trên tab.
   - `tests/gto.test.ts`: test ICM 6-max được nâng giới hạn tổng lên 15 giây (điều kiện "giải dưới 5 giây" giữ nguyên) vì nó giải hai lần và hay quá 5 giây khi chạy song song với test server. Tổng 89 test pass.
   - `gto-trainer.html` và `gto-trainer-pwa/` đã build lại có tab Bạn bè (cả hai dùng server Cloudflare).
+  - Worker Cloudflare phục vụ luôn `gto-trainer-pwa/` (`[assets]` trong `wrangler.toml`): **https://poker-pvp.dolphung0708.workers.dev** là app + server, link mời `…/?room=MÃ`. Đã thử cả hệ thống bằng `wrangler dev` + Chrome headless (3 người, nhiều ván, service worker hoạt động).
 - Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
 ## Giới hạn đã biết
