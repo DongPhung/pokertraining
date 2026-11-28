@@ -90,7 +90,6 @@ Cần chốt hướng ở đầu session:
 - Bot đấu bot có solver flop/turn/river, 2 × 1.500 ván: GTO hơn Nit +82, Station +117, Maniac +314 bb/100 (all-in EV); đường nhanh cùng seed: −27, +56, +243. Mẫu nhỏ, nhiễu lớn (chi tiết trong `TRANG-THAI.md`).
 - Còn mở: lời giải flop không có cược river nên tay mạnh hay overbet ở flop; dữ liệu A chỉ có 100bb và theo nhóm tay; chưa đo trên điện thoại thật.
 
-
 ---
 
 ## S5 — Preflop nhiều người (nặng)
