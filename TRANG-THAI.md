@@ -58,7 +58,17 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - Showdown: lật bài người thắng; nếu cược đã đóng vì all-in thì lật tất cả. Người thua tự úp (chưa có nút Show tự nguyện).
   - Chỉ hai đường ra cho client: `viewFor(id)` (chỉ bài của mình, bài người khác chỉ khi được lật) và `takeSummaries(id)` (dữ liệu lịch sử phòng, chỉ chứa lá đã biết).
   - Test: `tests/engine8.test.ts` (7 side pot với 8 người all-in, bảo toàn chip, xáo bài đều), `tests/pvpTable.test.ts` (16 test luật + mô phỏng 10.000 ván có người vào/ra/rớt mạng/hết giờ: bảo toàn chip mỗi bước, không lộ bài). Tổng 68 test pass.
-- Tiếp theo: P2 — server phòng (lõi phòng + adapter Node `ws`, rồi adapter Cloudflare Durable Object).
+- **P2 xong 28/11/2026** (chi tiết cách chạy: `gto-trainer-source/server/README.md`):
+  - `PvpTable`: thời gian cấu hình được (`timing`, để test nhanh), `toJSON()` / `PvpTable.fromJSON()` (dựng lại ván bằng bộ bài + chuỗi hành động), giới hạn 30 bản lịch sử chờ gửi mỗi người.
+  - `src/pvp/protocol.ts`: kiểu tin client/server, kiểm tra tin (≤ 1 KB), 12 emoji cố định, mã phòng 6 ký tự (bỏ 0/O/1/I), mã đóng kết nối (4001 phòng đầy, 4002 không có phòng, 4003 bị kick, 4004 bị tab khác thay, 4008 gửi quá nhanh).
+  - `src/pvp/room.ts` — `Room`, không phụ thuộc nền tảng: token để nối lại đúng ghế, tab mới thay tab cũ, `roomFull`, emoji cách nhau ≥ 2 giây, lệnh chủ phòng (start/pause/resume/kick), leave, giới hạn 20 tin/giây mỗi kết nối, đóng phòng sau 5 phút không ai kết nối, gửi `state` (góc nhìn riêng từng người) và `hands` (lịch sử ván), `snapshot()` / `Room.restore()`.
+  - `server/node/server.ts`: Node + `ws`, mọi phòng trong RAM, hẹn giờ theo `nextWake()`, heartbeat 25 giây, phục vụ luôn `dist/` (một link Quick Tunnel cho cả app và phòng). `npm run server`, `npm run server:fast`.
+  - `server/cf/`: Cloudflare Worker + Durable Object `RoomDO` (WebSocket Hibernation, alarm, lưu snapshot sau mỗi sự kiện, `deleteAll()` khi đóng phòng), `wrangler.toml` dùng SQLite DO (gói Free). Project npm riêng để không làm nặng `npm install` của app.
+  - `server/tools/bots.ts`: 8 bot chơi qua WebSocket thật (`npm run bots -- <url> <số ván>`). Kết quả: Node 501 ván / 40 giây, Cloudflare (`wrangler dev`) 501 ván / 93 giây, không lỗi: không lộ bài, chip khớp, người thứ 9 bị từ chối, rớt mạng nối lại đúng ghế, đủ lịch sử.
+  - Test mới: `tests/pvpRoom.test.ts` (15), `tests/pvpServer.test.ts` (2, server Node thật + bot 40 ván), snapshot và giới hạn lịch sử trong `tests/pvpTable.test.ts`. Tổng 87 test pass.
+  - Lưu ý: máy chỉ có 2 CPU thì test server chạy song song có thể làm test thời gian cũ `gto.test.ts` (ngưỡng 5 giây) chậm theo; chạy riêng vẫn pass.
+  - Chưa deploy: cần tài khoản của user (Cloudflare: `npx wrangler login` rồi `npm run deploy` trong `server/cf`; hoặc Render/Koyeb theo README).
+- Tiếp theo: P3 — sảnh, phòng chờ và bàn 8 ghế trên client.
 
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.

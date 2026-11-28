@@ -8,18 +8,25 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc",
-    "build:pwa": "vite build --mode pwa && node scripts/makeSW.mjs"
+    "build:pwa": "vite build --mode pwa && node scripts/makeSW.mjs",
+    "server": "tsx server/node/server.ts",
+    "server:fast": "PVP_FAST=1 tsx server/node/server.ts",
+    "bots": "tsx server/tools/bots.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
     "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^5.1.2"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
 }

@@ -21,6 +21,8 @@ export const NEXT_HAND_MS = 3_000;
 export const SHOWDOWN_HAND_MS = 5_000;
 export const TIMEOUTS_TO_SIT_OUT = 2;
 export const MAX_NAME = 16;
+/** finished-hand summaries kept for a player whose client has not collected them (e.g. offline) */
+export const MAX_PENDING_SUMMARIES = 30;
 
 export type JoinError = 'roomFull' | 'seatTaken' | 'badName' | 'alreadySeated';
 export type ActError = 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated';
@@ -116,9 +118,47 @@ export interface HandSummary {
   net: number[]; // by hand index
 }
 
+export interface PvpTiming {
+  actionMs: number;
+  reconnectMs: number;
+  nextHandMs: number;
+  showdownMs: number;
+}
+export const DEFAULT_TIMING: PvpTiming = {
+  actionMs: ACTION_MS, reconnectMs: RECONNECT_MS, nextHandMs: NEXT_HAND_MS, showdownMs: SHOWDOWN_HAND_MS,
+};
+
 export interface PvpTableOptions {
   now?: number;
   randInt?: (n: number) => number;
+  /** shorter pauses for bot tests; the real rooms use DEFAULT_TIMING */
+  timing?: Partial<PvpTiming>;
+}
+
+/** Plain-JSON state of a table, for saving in Durable Object storage. */
+export interface TableSnapshot {
+  v: 1;
+  seats: (PvpPlayer | null)[];
+  hostId: string | null;
+  started: boolean;
+  paused: boolean;
+  phase: 'waiting' | 'hand' | 'between';
+  handId: number;
+  handSeats: number[];
+  handIds: string[];
+  handNames: string[];
+  buttonSeat: number;
+  deadline: number | null;
+  betweenUntil: number | null;
+  lastResult: ResultView | null;
+  forfeited: number;
+  totalBoughtIn: number;
+  version: number;
+  now: number;
+  timing: PvpTiming;
+  summaries: Record<string, HandSummary[]>;
+  /** the current or last hand, rebuilt by replaying its actions on the same deck */
+  hand: { stacks: number[]; button: number; deck: Card[]; actions: { type: string; to?: number }[] } | null;
 }
 
 export class PvpTable {
@@ -143,6 +183,7 @@ export class PvpTable {
 
   private now: number;
   private randInt: (n: number) => number;
+  readonly timing: PvpTiming;
   private summaries = new Map<string, HandSummary[]>();
   private handIds: string[] = []; // player id per hand index (kept even if they leave)
   private handNames: string[] = [];
@@ -150,6 +191,7 @@ export class PvpTable {
   constructor(opts: PvpTableOptions = {}) {
     this.now = opts.now ?? Date.now();
     this.randInt = opts.randInt ?? cryptoRandomInt;
+    this.timing = { ...DEFAULT_TIMING, ...opts.timing };
   }
 
   // ---------------------------------------------------------------- queries
@@ -174,7 +216,7 @@ export class PvpTable {
     const ds: number[] = [];
     if (this.deadline !== null) ds.push(this.deadline);
     if (this.betweenUntil !== null) ds.push(this.betweenUntil);
-    for (const p of this.players) if (p.disconnectedAt !== null) ds.push(p.disconnectedAt + RECONNECT_MS);
+    for (const p of this.players) if (p.disconnectedAt !== null) ds.push(p.disconnectedAt + this.timing.reconnectMs);
     return ds.length ? Math.min(...ds) : null;
   }
 
@@ -330,7 +372,7 @@ export class PvpTable {
     this.now = now;
     // reconnect grace expired -> treated as leaving
     for (const p of this.players) {
-      if (p.disconnectedAt !== null && now >= p.disconnectedAt + RECONNECT_MS) this.leave(p.id, now);
+      if (p.disconnectedAt !== null && now >= p.disconnectedAt + this.timing.reconnectMs) this.leave(p.id, now);
     }
     // action timeout (loop: several timeouts can be overdue after a long sleep)
     let guard = 0;
@@ -416,6 +458,45 @@ export class PvpTable {
     return s;
   }
 
+  // ---------------------------------------------------------------- persistence
+
+  toJSON(): TableSnapshot {
+    const h = this.hand;
+    return structuredClone({
+      v: 1 as const,
+      seats: this.seats, hostId: this.hostId, started: this.started, paused: this.paused, phase: this.phase,
+      handId: this.handId, handSeats: this.handSeats, handIds: this.handIds, handNames: this.handNames,
+      buttonSeat: this.buttonSeat, deadline: this.deadline, betweenUntil: this.betweenUntil, lastResult: this.lastResult,
+      forfeited: this.forfeited, totalBoughtIn: this.totalBoughtIn, version: this.version, now: this.now,
+      timing: this.timing, summaries: Object.fromEntries(this.summaries),
+      hand: h ? {
+        stacks: h.startStacks.slice(), button: h.button, deck: h.deckOrder.slice(),
+        actions: h.log.filter(a => !a.type.startsWith('post')).map(a => (a.type === 'bet' || a.type === 'raise' ? { type: a.type, to: a.to } : { type: a.type })),
+      } : null,
+    });
+  }
+
+  static fromJSON(snap: TableSnapshot, opts: Omit<PvpTableOptions, 'now' | 'timing'> = {}): PvpTable {
+    if (snap.v !== 1) throw new Error('unknown snapshot version');
+    const t = new PvpTable({ now: snap.now, randInt: opts.randInt, timing: snap.timing });
+    const s = structuredClone(snap);
+    for (let i = 0; i < PVP_SEATS; i++) t.seats[i] = s.seats[i] ?? null;
+    t.hostId = s.hostId; t.started = s.started; t.paused = s.paused; t.phase = s.phase; t.handId = s.handId;
+    t.handSeats = s.handSeats; t.handIds = s.handIds; t.handNames = s.handNames; t.buttonSeat = s.buttonSeat;
+    t.deadline = s.deadline; t.betweenUntil = s.betweenUntil; t.lastResult = s.lastResult;
+    t.forfeited = s.forfeited; t.totalBoughtIn = s.totalBoughtIn; t.version = s.version;
+    t.summaries = new Map(Object.entries(s.summaries));
+    if (s.hand) {
+      const h = new Hand({ stacks: s.hand.stacks, button: s.hand.button, sb: PVP_SB, bb: PVP_BB, ante: 0, deck: s.hand.deck });
+      for (const a of s.hand.actions) {
+        if (h.finished) break;
+        h.act(a.type === 'bet' || a.type === 'raise' ? { type: a.type, to: a.to } : { type: a.type as Action['type'] });
+      }
+      t.hand = h;
+    }
+    return t;
+  }
+
   // ---------------------------------------------------------------- internals
 
   private touch() { this.version++; }
@@ -480,7 +561,7 @@ export class PvpTable {
       h.act({ type: 'fold' });
     }
     if (h.finished) { this.finishHand(); return; }
-    if (resetClock || h.toAct !== before || this.deadline === null) this.deadline = this.now + ACTION_MS;
+    if (resetClock || h.toAct !== before || this.deadline === null) this.deadline = this.now + this.timing.actionMs;
     this.touch();
   }
 
@@ -528,6 +609,7 @@ export class PvpTable {
         handId: this.handId, ts: this.now, sb: PVP_SB, bb: PVP_BB, seats: this.handSeats.slice(), names: this.handNames.slice(),
         stacks: h.startStacks.slice(), button: h.button, actions, board: h.board.slice(), heroIndex: i, known, net: res.net.slice(),
       });
+      if (list.length > MAX_PENDING_SUMMARIES) list.splice(0, list.length - MAX_PENDING_SUMMARIES);
       this.summaries.set(p.id, list);
     });
     // remove leavers, auto top-up
@@ -536,7 +618,7 @@ export class PvpTable {
       if (p.stack === 0 && p.autoTopup) { p.stack = PVP_STACK; p.buyIns++; this.totalBoughtIn += PVP_STACK; }
     }
     this.phase = 'between';
-    this.betweenUntil = this.now + (wentToShowdown ? SHOWDOWN_HAND_MS : NEXT_HAND_MS);
+    this.betweenUntil = this.now + (wentToShowdown ? this.timing.showdownMs : this.timing.nextHandMs);
     this.touch();
   }
 }

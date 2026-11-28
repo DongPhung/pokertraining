@@ -288,3 +288,63 @@ describe('PvP privacy and conservation (simulation)', () => {
     expect(showdowns).toBeGreaterThan(500);
   }, 120_000);
 });
+
+describe('PvP snapshot', () => {
+  it('a table rebuilt from JSON gives identical views, deadlines and chips', () => {
+    const rng = makeRng(99);
+    const ri = (n: number) => Math.floor(rng() * n);
+    let t = new PvpTable({ now: T0, randInt: ri });
+    let now = T0;
+    for (let i = 0; i < 6; i++) t.join(`s${i}`, `S${i}`, undefined, now);
+    t.start('s0', now);
+    let roundTrips = 0;
+    let guard = 0;
+    while (t.handId < 1000) {
+      if (guard++ > 200_000) throw new Error('simulation stuck');
+      now += 1 + ri(300);
+      if (rng() < 0.01) { const p = t.players[ri(t.players.length)]; t.disconnect(p.id, now); }
+      if (rng() < 0.02) for (const p of t.players) if (!p.connected) t.reconnect(p.id, now);
+      for (const p of t.players) if (p.stack === 0) t.topup(p.id, now);
+      for (const p of t.players) if (p.sittingOut) t.sitIn(p.id, now);
+      if (t.phase === 'hand' && t.hand) {
+        const id = t.seats[t.handSeats[t.hand.toAct]]!.id;
+        const L = t.viewFor(id).legal!;
+        const x = rng();
+        t.act(id, t.handId, x < 0.3 && L.canFold ? { type: 'fold' } : x < 0.5 && L.canRaise ? { type: 'raise', to: L.minTo } : { type: 'call' }, now);
+      }
+      t.tick(now);
+      if (t.phase === 'between') { now = t.betweenUntil!; t.tick(now); }
+      if (t.phase === 'waiting') {
+        for (const p of t.players) t.reconnect(p.id, now);
+        while (t.players.length < 2) t.join(`x${now}${t.players.length}`, 'X', undefined, now);
+        if (!t.started) t.start(t.hostId!, now);
+      }
+
+      if (rng() < 0.9) for (const p of t.players) t.takeSummaries(p.id); // the room hands these out right away
+      const copy = PvpTable.fromJSON(JSON.parse(JSON.stringify(t)), { randInt: ri });
+      roundTrips++;
+      for (const p of t.players) expect(JSON.stringify(copy.viewFor(p.id))).toBe(JSON.stringify(t.viewFor(p.id)));
+      expect(copy.nextDeadline()).toBe(t.nextDeadline());
+      expect(copy.chipsInPlay()).toBe(t.chipsInPlay());
+      t = copy; // keep playing on the rebuilt table
+    }
+    expect(roundTrips).toBeGreaterThan(1000);
+    expect(t.totalBoughtIn).toBe(t.chipsInPlay() + t.forfeited);
+  }, 120_000);
+});
+
+describe('PvP summaries cap', () => {
+  it('keeps at most 30 uncollected summaries per player', () => {
+    const t = table(2);
+    t.start('p0', T0);
+    let now = T0;
+    while (t.handId < 40) {
+      if (t.phase === 'hand') t.act(actorId(t), t.handId, { type: 'fold' }, now);
+      now += 10_000;
+      t.tick(now);
+    }
+    const s = t.takeSummaries('p1');
+    expect(s.length).toBe(30);
+    expect(s[s.length - 1].handId).toBeGreaterThan(s[0].handId);
+  });
+});

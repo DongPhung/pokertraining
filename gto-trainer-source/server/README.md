@@ -1,0 +1,64 @@
+# Server phòng PvP (chế độ "Chơi với bạn")
+
+Một phòng = một bàn 8 ghế. Server là bên quyết định duy nhất: bộ bài, luật và đồng hồ chạy trên server, mỗi người chỉ nhận bài của mình. Không có database: phòng chỉ sống khi còn người, đóng sau 5 phút không ai kết nối.
+
+Có hai cách chạy, cùng một giao thức và cùng một lõi phòng (`src/pvp/room.ts`, `src/pvp/table.ts`):
+
+| Cách chạy | Thư mục | Khi nào dùng |
+| --- | --- | --- |
+| Node + `ws` | `server/node/` | Chạy trên máy của bạn (kèm Cloudflare Quick Tunnel), Render, Koyeb |
+| Cloudflare Workers + Durable Objects | `server/cf/` | Bản chính cho buổi chơi thật (gói Free) |
+
+Giao thức: `src/pvp/protocol.ts`. Đường dẫn giống nhau ở cả hai bản:
+
+- `POST /api/rooms` → `{ code }`: tạo phòng (mã 6 ký tự)
+- `GET /api/rooms/:code` → `{ exists, players, full }`
+- `GET /ws/:code` → WebSocket vào phòng
+- `GET /health` → `ok`
+
+## Chạy trên máy (Node)
+
+```bash
+cd gto-trainer-source
+npm install
+npm run server          # http://localhost:8787 — phục vụ luôn dist/ nếu đã npm run build
+```
+
+Cho bạn bè vào qua internet mà không cần tài khoản (máy phải bật suốt buổi, link đổi mỗi lần chạy):
+
+```bash
+cloudflared tunnel --url http://localhost:8787
+```
+
+## Render / Koyeb (Node, miễn phí, server ngủ khi rảnh)
+
+- Root directory: `gto-trainer-source`
+- Build command: `npm install`
+- Start command: `npm run server` (đọc biến `PORT` do nền tảng cấp)
+- Node ≥ 20.
+
+Server free có thể ngủ hoặc khởi động lại; khi đó mọi phòng đang mở bị mất.
+
+## Cloudflare Workers + Durable Objects
+
+```bash
+cd gto-trainer-source/server/cf
+npm install
+npm run dev             # chạy thử trên máy: http://localhost:8787
+npx wrangler login      # một lần, bằng tài khoản Cloudflare của bạn
+npm run deploy          # ra địa chỉ https://poker-pvp.<tên-tài-khoản>.workers.dev
+```
+
+Durable Object lưu trạng thái phòng vào storage riêng của nó sau mỗi sự kiện (vì object có thể ngủ giữa hai tin nhắn) và xoá sạch bằng `deleteAll()` khi phòng đóng.
+
+## Kiểm tra bằng bot
+
+```bash
+npm run server:fast                              # Node, nghỉ 30 ms giữa các ván
+npm run bots -- http://localhost:8787 500        # 8 bot chơi 500 ván
+# hoặc bản Cloudflare: (cd server/cf && npm run dev:fast) rồi chạy bots với cổng đó
+```
+
+Bot kiểm tra: không ai thấy bài người khác (trừ bài đã lật), tổng chip khớp giữa các ván, người thứ 9 bị từ chối (`roomFull`), người rớt mạng giữa ván nối lại đúng ghế, mỗi người nhận đủ lịch sử ván.
+
+Kết quả ngày 28/11/2026: Node 501 ván / 40 giây, Cloudflare (`wrangler dev`) 501 ván / 93 giây, không lỗi.

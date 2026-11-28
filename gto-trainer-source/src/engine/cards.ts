@@ -45,7 +45,7 @@ export function cryptoRandomInt(n: number): number {
   const limit = Math.floor(0x100000000 / n) * n;
   const buf = new Uint32Array(1);
   for (;;) {
-    globalThis.crypto.getRandomValues(buf);
+    crypto.getRandomValues(buf);
     if (buf[0] < limit) return buf[0] % n;
   }
 }
