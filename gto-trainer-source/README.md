@@ -1,0 +1,32 @@
+# GTO Trainer — Final Table + Cash (HTML5)
+
+NLH 6-max, PvE với bot GTO + trainer. Hai chế độ: final table tournament (ICM) và cash game 6-max (chip EV, nhiều kiểu bot).
+
+```bash
+npm install
+npm run dev        # chạy thử
+npm test           # 35 unit test
+npm run build      # ra dist/index.html (1 file, mở trực tiếp trên điện thoại/PC)
+npm run build:pwa  # ra thư mục dist-pwa/ (bản cài được như app, chơi offline)
+npx tsx scripts/genEquity.ts 12000   # tạo lại bảng equity 169x169
+npx tsx scripts/genCash.ts           # giải lại range preflop cash 50/100/200bb
+python3 scripts/makeIcons.py         # vẽ lại icon app (pwa-public/)
+```
+
+Cấu trúc: `src/engine` (luật, evaluator, tournament) · `src/gto` (equity, ICM, solver push/fold, preflop solver, postflop solver turn+river, Web Worker) ·
+`src/bot/advisor.ts` (chiến lược bot + gợi ý) · `src/trainer` (chấm điểm) · `src/ui` (giao diện).
+
+## Cài lên điện thoại (PWA)
+
+Bản `dist-pwa/` (hoặc file gto-trainer-pwa.zip) là app web cài được và chạy offline. Service worker chỉ hoạt động khi trang được mở qua **https** (hoặc localhost), nên cần đưa thư mục lên một host tĩnh:
+
+1. **Netlify Drop** (nhanh nhất, miễn phí): vào app.netlify.com/drop, kéo thả cả thư mục `dist-pwa` vào trang. Bạn nhận được một địa chỉ https.
+2. **GitHub Pages**: tạo repo, đưa nội dung `dist-pwa/` lên nhánh `gh-pages` (hoặc thư mục `docs/`), bật Pages trong Settings.
+3. Mở địa chỉ đó trên điện thoại:
+   - Android (Chrome): menu ⋮ → "Cài đặt ứng dụng", hoặc nút "Cài lên máy" trong ⚙ Cài đặt của game.
+   - iPhone (Safari): nút Chia sẻ → "Thêm vào MH chính".
+4. Sau lần mở đầu, app chạy được khi không có mạng. Khi bạn đưa bản build mới lên, app tự cập nhật ở lần mở kế tiếp.
+
+File `gto-trainer.html` (một file) vẫn mở thẳng được trên máy, chơi offline, nhưng không cài như app được.
+
+Dữ liệu (lịch sử ván, thống kê, phiên cash, cài đặt) lưu trong trình duyệt của từng máy; bản PWA và bản một file có dữ liệu riêng.

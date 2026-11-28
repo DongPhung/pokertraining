@@ -1,0 +1,1327 @@
+import './style.css';
+import { type Card, rankOf, suitOf, RANKS, SUIT_SYMBOLS, makeRng } from '../engine/cards';
+import { Hand, STREET_NAMES, type Action } from '../engine/game';
+import { CATEGORY_NAMES_VI, categoryOf } from '../engine/evaluator';
+import { Tournament, PAYOUTS, PRIZE_POOL, LEVELS } from '../engine/tournament';
+import { advise, sampleAction, regimeOf, type Advice, type GridLayer } from '../bot/advisor';
+import { prepareHand } from '../gto/solverClient';
+import { HandModel } from '../bot/handModel';
+import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats } from '../engine/cash';
+import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
+import { simulateCash } from '../sim/cashSim';
+import type { AdvisorCtx } from '../bot/advisor';
+import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
+import { className, classOf } from '../gto/handclass';
+import { icm } from '../gto/icm';
+import {
+  storeFeedback, adviceFromStored, loadHistory, saveHand, loadStats, addToStats, clearAll, CATEGORIES,
+  loadDrillConfig, saveDrillConfig, replayRecord, holeIndex, isCashCategory,
+  loadCashSession, saveCashSession, loadCashConfig, saveCashConfig, loadSettings, saveSettings, type Settings, type CashConfig, type HandRecord, type StatsByCat, type StoredFeedback, type DrillConfig,
+} from '../trainer/records';
+
+type Mode = 'tour' | 'cash' | 'drill' | 'review';
+type DrillKind = 'pf-open' | 'pf-call' | 'pre-open' | 'pre-vsraise' | 'cash-rfi' | 'cash-vsopen' | 'cash-vs3bet' | 'cash-bvb';
+
+const BOT_NAMES = ['Akira', 'Mei', 'Sora', 'Ren', 'Yuki'];
+const SLOTS = [
+  { x: 50, y: 86 }, { x: 13, y: 67 }, { x: 14, y: 26 }, { x: 50, y: 8 }, { x: 86, y: 26 }, { x: 87, y: 67 },
+];
+const DRILL_SLOTS: Record<number, number[]> = { 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 5], 5: [0, 1, 2, 4, 5], 6: [0, 1, 2, 3, 4, 5] };
+
+const rng = makeRng();
+
+const S = {
+  mode: 'tour' as Mode,
+  t: null as Tournament | null,
+  hand: null as Hand | null,
+  names: [] as string[], // by hand seat
+  slots: [] as number[], // slot per hand seat
+  ghosts: [] as { slot: number; name: string; text: string }[],
+  heroSeat: 0,
+  waitingHero: false,
+  raiseTo: 0,
+  set: loadSettings() as Settings,
+  settingsOpen: false,
+  sizingOpen: false,
+  seenCards: new Set<string>(),
+  seenActs: new Set<string>(),
+  collect: null as number[] | null,
+  dealKey: '',
+  autoTimer: 0 as unknown as ReturnType<typeof setTimeout>,
+  fast: false,
+  advice: null as Advice | null, // precomputed for hero's current decision
+  showHint: false,
+  lastFeedback: null as Feedback | null,
+  history: [] as Feedback[],
+  stats: { graded: 0, good: 0, mistakes: 0, evLoss: 0 } as SessionStats,
+  statsBB: { graded: 0, good: 0, mistakes: 0, evLoss: 0 } as SessionStats,
+  handOver: false,
+  resultText: '',
+  modal: null as null | { title: string; big: string; text: string },
+  drillAnswered: false,
+  timer: 0 as unknown as ReturnType<typeof setTimeout>,
+  showLog: false,
+  solving: false,
+  model: null as HandModel | null,
+  rec: null as HandRecord | null,
+  histList: loadHistory() as HandRecord[],
+  allStats: loadStats() as StatsByCat,
+  reviewId: null as number | null,
+  reviewStep: 0,
+  reviewReveal: true,
+  drillCfg: loadDrillConfig() as DrillConfig,
+  drillMsg: '',
+  viewBB: null as number | null,
+  saved: {} as Partial<Record<'tour' | 'cash', Record<string, unknown>>>,
+  cash: null as null | { table: CashTable; depth: number; net: number[]; ev: number[] },
+  cashCfg: loadCashConfig() as CashConfig,
+  cashSetup: false,
+  simText: '',
+  drillKind: '' as DrillKind | '',
+};
+
+const app = document.getElementById('app')!;
+const $ = <T extends HTMLElement = HTMLElement>(sel: string) => app.querySelector(sel) as T | null;
+
+// ---------------- helpers ----------------
+function bbFmt(chips: number, bb = S.viewBB ?? S.hand?.bb ?? 2000): string {
+  if (S.set.unit === 'chips') {
+    const c = Math.round(chips);
+    return c >= 100000 ? (c / 1000).toFixed(0) + 'K' : c >= 10000 ? (c / 1000).toFixed(1).replace(/\.0$/, '') + 'K' : c.toLocaleString('vi-VN');
+  }
+  const v = chips / bb;
+  const s = v >= 100 ? v.toFixed(0) : v.toFixed(1);
+  return s.replace(/\.0$/, '') + 'bb';
+}
+function money(x: number) { return '$' + x.toFixed(2); }
+/** Cards dealt for the first time in this hand get a short deal-in animation. */
+function dealCls(c: Card): string {
+  if (!S.dealKey || S.mode === 'review') return '';
+  const k = S.dealKey + ':' + c;
+  if (S.seenCards.has(k)) return '';
+  S.seenCards.add(k);
+  return 'deal';
+}
+function cardHTML(c: Card | null, extra = ''): string {
+  if (c === null) return `<div class="card back ${extra}"></div>`;
+  const s = suitOf(c);
+  return `<div class="card ${'cdhs'[s]} ${extra}"><span class="r">${RANKS[rankOf(c)].replace('T', '10')}</span><span class="s">${SUIT_SYMBOLS[s]}</span></div>`;
+}
+const payoutsNow = () => PAYOUTS;
+const isPlay = () => S.mode === 'tour' || S.mode === 'cash';
+const isCashDrill = () => S.mode === 'drill' && S.drillKind.startsWith('cash');
+/** Advisor context for the current mode (cash adds the solver depth and each seat's profile). */
+function ctxNow(): AdvisorCtx {
+  if (S.mode === 'cash' && S.cash) {
+    return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat } };
+  }
+  if (isCashDrill()) return { payouts: [1], rng, cash: { depth: S.drillCfg.cashDepth, profiles: S.names.map(() => 'gto' as Profile), hero: S.heroSeat } };
+  return { payouts: payoutsNow(), rng };
+}
+const unitOf = (a: { unit?: string } | null | undefined) => (a?.unit === 'bb' ? 'bb' : '$');
+function fmtEV(x: number, unit: string) { return unit === 'bb' ? `${x >= 0 ? '' : '-'}${Math.abs(x).toFixed(2)}bb` : money(x * PRIZE_POOL); }
+function fmtLoss(x: number, unit: string) { return unit === 'bb' ? `${x.toFixed(2)}bb` : money(x); }
+
+/** The seat's latest action on the current street (null if none / only blind posts). */
+interface SeatAction { kind: 'check' | 'call' | 'bet' | 'raise' | 'allin' | 'fold'; to: number; logIdx: number }
+function lastAction(h: Hand, seat: number): SeatAction | null {
+  for (let i = h.log.length - 1; i >= 0; i--) {
+    const a = h.log[i];
+    if (a.seat !== seat) continue;
+    if (a.type === 'fold') return { kind: 'fold', to: 0, logIdx: i };
+    if (a.street !== h.street && !h.finished) return h.allIn[seat] ? { kind: 'allin', to: 0, logIdx: i } : null;
+    if (a.type === 'post-sb' || a.type === 'post-bb' || a.type === 'post-ante') return null;
+    if (a.allIn && a.type !== 'check') return { kind: 'allin', to: a.to, logIdx: i };
+    return { kind: a.type as SeatAction['kind'], to: a.to, logIdx: i };
+  }
+  return null;
+}
+
+/** Position token colour class (BTN is marked by the dealer chip instead). */
+function posToken(name: string): string {
+  if (name === 'BTN') return '';
+  const label = name === 'BTN/SB' ? 'SB' : name;
+  const cls = S.set.posColor ? `p-${label.toLowerCase()}` : 'p-plain';
+  return `<span class="ptok ${cls}">${label}</span>`;
+}
+
+/** Where each seat's bet chip sits on the felt (between the seat and the pot, clear of cards and labels). */
+// slots: 0 = you (bottom), 1 = left-bottom, 2 = left-top, 3 = top, 4 = right-top, 5 = right-bottom
+const CHIP_POS = [{ x: 50, y: 68 }, { x: 34, y: 62 }, { x: 39, y: 35 }, { x: 50, y: 25 }, { x: 61, y: 35 }, { x: 66, y: 62 }];
+/** Dealer chip: on the felt beside its seat, toward the table centre. */
+const DEALER_POS = [{ x: 70, y: 78 }, { x: 26, y: 55 }, { x: 31, y: 24 }, { x: 69, y: 11 }, { x: 69, y: 24 }, { x: 74, y: 55 }];
+
+/** Amount with a smaller unit: "14" + "bb". */
+function amountHTML(chips: number): string {
+  const t = bbFmt(chips);
+  const m = t.match(/^(.*?)(bb|K)?$/)!;
+  return `${m[1]}${m[2] ? `<small>${m[2]}</small>` : ''}`;
+}
+
+// ---------------- tournament flow ----------------
+function newTournament() {
+  S.lastFeedback = null;
+  clearTimeout(S.timer);
+  S.mode = 'tour';
+  S.modal = null;
+  S.t = new Tournament({ names: ['Bạn', ...BOT_NAMES], rng, handsPerLevel: 10 });
+  nextHand();
+}
+
+function newDealKey() { S.dealKey = String(Date.now() + Math.random()); S.seenCards.clear(); S.seenActs.clear(); S.collect = null; }
+
+function nextHand() {
+  clearTimeout(S.autoTimer);
+  newDealKey();
+  if (S.mode === 'cash') nextCashHand();
+  else {
+    const t = S.t!;
+    if (t.isOver()) return endTournament();
+    S.hand = t.startHand();
+    S.heroSeat = t.seatMap.indexOf(0);
+    S.names = t.seatMap.map(i => t.players[i].name);
+    S.slots = t.seatMap.slice();
+    S.ghosts = t.players.filter(p => p.place !== null).map(p => ({ slot: p.id, name: p.name, text: `Hạng ${p.place}` }));
+  }
+  S.handOver = false;
+  S.resultText = '';
+  S.advice = null; S.showHint = false;
+  const h = S.hand!;
+  S.model?.dispose();
+  S.model = new HandModel(h, ctxNow());
+  const isCash = S.mode === 'cash';
+  S.rec = {
+    id: Date.now(), ts: Date.now(), game: isCash ? 'cash' : 'tour',
+    handNo: isCash ? S.cash!.table.handNo + 1 : S.t!.handNo + 1, level: isCash ? 0 : S.t!.level + 1, sb: h.sb, bb: h.bb, ante: h.ante,
+    stacks: h.startStacks.slice(), button: h.button, deck: h.deckOrder.slice(), actions: [], names: S.names.slice(),
+    slots: S.slots.slice(), ghosts: S.ghosts.map(g => ({ ...g })), heroSeat: S.heroSeat, heroNet: 0, resultText: '', feedback: [],
+  };
+  if (isCash) { render(); step(); return; }
+  S.solving = true;
+  render();
+  prepareHand(h, payoutsNow()).then(() => {
+    if (S.hand !== h) return;
+    S.solving = false;
+    step();
+  });
+}
+
+async function getAdvice(h: Hand, seat: number): Promise<Advice> {
+  const m = isPlay() ? S.model : null;
+  let a: Advice | null = null;
+  if (m && m.h === h) {
+    try { a = await m.advise(seat); } catch (e) { console.error(e); }
+  }
+  if (!a) a = advise(h, seat, ctxNow());
+  // cash bots bend postflop play toward their profile
+  if (S.mode === 'cash' && S.cash && seat !== S.heroSeat && h.street > 0) a = profilePostflop(a, S.cash.table.seats[seat].profile as Profile);
+  // hero postflop in cash: rule-based exploit note against the non-GTO opponents still in the pot
+  if (S.mode === 'cash' && S.cash && seat === S.heroSeat && h.street > 0) {
+    const opp = S.cash.table.seats.map((x, i) => ({ x, i })).filter(o => o.i !== seat && !h.folded[o.i] && o.x.profile !== 'gto');
+    if (opp.length) {
+      a = { ...a, exploit: { label: '', key: '', gain: 0, evs: [], note: '(ước lượng) ' + opp.map(o => `Trước ${o.x.name} [${PROFILE_INFO[o.x.profile as Profile].short}]: ${PROFILE_INFO[o.x.profile as Profile].exploit}`).join(' ') } };
+    }
+  }
+  return a;
+}
+
+function step() {
+  const h = S.hand!;
+  clearTimeout(S.timer);
+  if (h.finished) return onHandEnd();
+  const m = isPlay() ? S.model : null;
+  if (m && m.h === h && m.needsPrepare()) {
+    S.solving = true;
+    S.waitingHero = false;
+    render();
+    m.prepare().catch(e => console.error(e)).then(() => {
+      if (S.hand !== h) return;
+      S.solving = false;
+      step();
+    });
+    return;
+  }
+  if (h.toAct === S.heroSeat) {
+    if (!S.waitingHero && S.set.vibrate && isPlay()) { try { navigator.vibrate?.(25); } catch { /* unsupported */ } }
+    S.waitingHero = true;
+    S.sizingOpen = false;
+    S.advice = null;
+    const L = h.legal();
+    S.raiseTo = defaultRaise(h);
+    if (!L.canRaise) S.raiseTo = 0;
+    render();
+    // precompute advice (solver may take a moment)
+    const logLen = h.log.length;
+    S.timer = setTimeout(async () => {
+      const a = await getAdvice(h, S.heroSeat);
+      if (S.hand !== h || !S.waitingHero || h.log.length !== logLen) return;
+      S.advice = a;
+      render();
+    }, 30);
+    return;
+  }
+  S.waitingHero = false;
+  render();
+  const heroOut = h.folded[S.heroSeat] && S.set.ffFold;
+  const delay = heroOut ? 120 : S.set.speed === 'fast' ? 220 : S.set.speed === 'slow' ? 1100 : 650;
+  S.timer = setTimeout(botAct, delay);
+}
+
+async function botAct() {
+  const h = S.hand!;
+  if (h.finished) return step();
+  const seat = h.toAct;
+  const adv = await getAdvice(h, seat);
+  if (S.hand !== h || h.toAct !== seat) return;
+  const act = sampleAction(adv, rng).action;
+  if (S.model && S.model.h === h) await S.model.observe(seat, act).catch(e => console.error(e));
+  if (S.hand !== h || h.toAct !== seat) return;
+  actThen(h, act, step);
+}
+
+/** Apply an action; if it closes a street with chips out, slide them into the pot first. */
+function actThen(h: Hand, a: Action, then: () => void) {
+  const before = h.streetBet.slice(), street = h.street;
+  h.act(a);
+  const closed = h.finished || h.street !== street;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const fast = h.folded[S.heroSeat] && S.set.ffFold;
+  if (closed && before.some(x => x > 0) && S.set.actionFx && !reduced && !fast) {
+    S.collect = before;
+    render();
+    setTimeout(() => { if (S.hand === h) { S.collect = null; then(); } }, 300);
+  } else then();
+}
+
+function heroAct(a: Action) {
+  const h = S.hand!;
+  if (!S.waitingHero) return;
+  if ((S.set.trainer && isPlay()) || S.mode === 'drill') {
+    const adv = S.advice ?? advise(h, S.heroSeat, ctxNow());
+    const handNo = S.mode === 'tour' ? (S.t!.handNo + 1) : S.mode === 'cash' && S.cash ? S.cash.table.handNo + 1 : S.history.length + 1;
+    const fb = gradeDecision(h, S.heroSeat, a, adv, handNo);
+    S.lastFeedback = fb;
+    S.history.unshift(fb);
+    if (S.history.length > 60) S.history.pop();
+    if (unitOf(adv) === 'bb') S.statsBB = updateStats(S.statsBB, fb); else S.stats = updateStats(S.stats, fb);
+    S.allStats = addToStats(S.allStats, fb);
+    if (isPlay() && S.rec) S.rec.feedback.push(storeFeedback(fb, decisionsOf(h).length));
+  }
+  S.waitingHero = false;
+  S.showHint = false;
+  S.advice = null;
+  if (S.mode === 'drill') {
+    S.drillAnswered = true;
+    revealDrill(a);
+    render();
+    return;
+  }
+  const m = S.model && S.model.h === h ? S.model : null;
+  (m ? m.observe(S.heroSeat, a).catch(e => console.error(e)) : Promise.resolve()).then(() => {
+    if (S.hand !== h) return;
+    actThen(h, a, step);
+  });
+}
+
+function onHandEnd() {
+  const h = S.hand!;
+  S.waitingHero = false;
+  S.handOver = true;
+  const r = h.result!;
+  const parts: string[] = [];
+  r.pots.forEach((p, i) => {
+    const who = p.winners.map(w => S.names[w]).join(' & ');
+    const sc = r.scores[p.winners[0]];
+    const how = sc !== null && r.shown.filter(Boolean).length > 1 ? ` (${CATEGORY_NAMES_VI[categoryOf(sc)]})` : '';
+    const label = r.pots.length > 1 ? (i === 0 ? 'Main pot' : `Side pot ${i}`) + ': ' : '';
+    parts.push(`${label}${who} thắng ${bbFmt(p.amount)}${how}`);
+  });
+  S.resultText = parts.join(' · ');
+  if (S.mode === 'tour') {
+    const busted = S.t!.finishHand();
+    if (busted.length) S.resultText += ' · Loại: ' + busted.map(b => `${b.name} (hạng ${b.place})`).join(', ');
+    if (S.rec) {
+      S.rec.actions = decisionsOf(h);
+      S.rec.heroNet = r.net[S.heroSeat];
+      S.rec.resultText = S.resultText;
+      S.histList = saveHand(S.rec);
+    }
+  } else if (S.mode === 'cash' && S.cash) {
+    const c = S.cash;
+    const evNet = allInAdjustedNet(h, S.heroSeat, rng);
+    c.table.finishHand();
+    const prevNet = c.net.length ? c.net[c.net.length - 1] : 0, prevEv = c.ev.length ? c.ev[c.ev.length - 1] : 0;
+    c.net.push(prevNet + r.net[S.heroSeat] / CASH_BB);
+    c.ev.push(prevEv + evNet / CASH_BB);
+    if (S.rec) {
+      S.rec.actions = decisionsOf(h);
+      S.rec.heroNet = r.net[S.heroSeat];
+      S.rec.resultText = S.resultText;
+      S.histList = saveHand(S.rec);
+    }
+    persistCash();
+  }
+  render();
+  if (S.set.autoNext > 0 && isPlay() && !(S.mode === 'tour' && S.t?.isOver())) {
+    clearTimeout(S.autoTimer);
+    const mode = S.mode;
+    S.autoTimer = setTimeout(() => { if (S.hand === h && S.handOver && S.mode === mode && !S.settingsOpen) nextHand(); }, S.set.autoNext * 1000);
+  }
+}
+
+/** The voluntary actions of a hand (posts excluded), in order. */
+function decisionsOf(h: Hand): HandRecord['actions'] {
+  return h.log.filter(e => e.type !== 'post-sb' && e.type !== 'post-bb' && e.type !== 'post-ante')
+    .map(e => (e.type === 'bet' || e.type === 'raise' ? { seat: e.seat, type: e.type, to: e.to } : { seat: e.seat, type: e.type }));
+}
+
+// ---------------- switching modes (pause / resume tournament & cash) ----------------
+const PLAY_KEYS = ['hand', 'names', 'slots', 'ghosts', 'heroSeat', 'handOver', 'resultText', 'model', 'rec', 'lastFeedback'] as const;
+function leavePlay() {
+  if (!isPlay()) return;
+  clearTimeout(S.timer);
+  const o: Record<string, unknown> = {};
+  for (const k of PLAY_KEYS) o[k] = (S as Record<string, unknown>)[k];
+  S.saved[S.mode as 'tour' | 'cash'] = o;
+  S.waitingHero = false;
+  S.solving = false;
+}
+function resumePlay(mode: 'tour' | 'cash'): boolean {
+  const o = S.saved[mode];
+  if (!o) return false;
+  for (const k of PLAY_KEYS) (S as Record<string, unknown>)[k] = o[k];
+  delete S.saved[mode];
+  S.mode = mode;
+  S.modal = null;
+  S.advice = null; S.showHint = false;
+  if (S.handOver) render(); else step();
+  return true;
+}
+function enterTour() {
+  if (S.mode === 'tour') return;
+  leavePlay();
+  if (!S.t || S.t.isOver() || !resumePlay('tour')) { delete S.saved.tour; newTournament(); }
+}
+function enterCash() {
+  if (S.mode === 'cash' && !S.cashSetup) return;
+  leavePlay();
+  S.modal = null;
+  if (S.cash && resumePlay('cash')) return;
+  if (!S.cash) {
+    const saved = loadCashSession();
+    if (saved) { S.lastFeedback = null; restoreCash(saved); nextHand(); return; }
+  }
+  S.mode = 'cash';
+  S.cashSetup = true;
+  S.hand = null;
+  render();
+}
+function enterDrill() { leavePlay(); newDrill(); }
+function enterReview() { leavePlay(); S.mode = 'review'; S.modal = null; S.histList = loadHistory(); render(); }
+
+// ---------------- cash game ----------------
+function resolveProfiles(cfg: CashConfig): Profile[] {
+  const pool: Profile[] = ['gto', 'nit', 'station', 'maniac'];
+  return ['gto', ...cfg.profiles.map(p => (p === 'random' ? pool[Math.floor(rng() * pool.length)] : p) as Profile)];
+}
+function startCash() {
+  delete S.saved.cash;
+  S.lastFeedback = null;
+  S.model?.dispose();
+  S.model = null;
+  const profiles = resolveProfiles(S.cashCfg);
+  const table = new CashTable({ names: ['Bạn', ...BOT_NAMES], profiles, depthBB: S.cashCfg.depth, rng });
+  S.cash = { table, depth: S.cashCfg.depth, net: [], ev: [] };
+  S.cashSetup = false;
+  S.mode = 'cash';
+  S.simText = '';
+  persistCash();
+  nextHand();
+}
+function persistCash() {
+  const c = S.cash;
+  if (!c) return;
+  saveCashSession({
+    depth: c.depth, button: c.table.button, handNo: c.table.handNo, net: c.net.slice(-2000), ev: c.ev.slice(-2000),
+    seats: c.table.seats.map(x => ({ name: x.name, isHero: x.isHero, profile: x.profile, stack: x.stack, buyIn: x.buyIn, hud: { ...x.hud } })),
+  });
+}
+function restoreCash(sv: NonNullable<ReturnType<typeof loadCashSession>>) {
+  const table = new CashTable({ names: sv.seats.map(x => x.name), profiles: sv.seats.map(x => x.profile), depthBB: sv.depth, rng });
+  sv.seats.forEach((x, i) => { Object.assign(table.seats[i], { stack: x.stack, buyIn: x.buyIn, hud: { ...emptyHud(), ...x.hud } as HudStats }); });
+  table.button = sv.button;
+  table.handNo = sv.handNo;
+  S.cash = { table, depth: sv.depth, net: sv.net ?? [], ev: sv.ev ?? [] };
+  S.mode = 'cash';
+  S.cashSetup = false;
+}
+function nextCashHand() {
+  const c = S.cash!;
+  S.hand = c.table.startHand();
+  S.heroSeat = 0;
+  S.names = c.table.seats.map(x => x.name);
+  S.slots = [0, 1, 2, 3, 4, 5];
+  S.ghosts = [];
+}
+
+function endTournament() {
+  const t = S.t!;
+  const me = t.players[0];
+  const place = me.place ?? 1;
+  S.modal = {
+    title: place === 1 ? 'Vô địch!' : `Bạn về hạng ${place}`,
+    big: money(t.prizeFor(place)),
+    text: `Sau ${t.handNo} ván. Trainer: ${S.stats.graded} quyết định được chấm, ${S.stats.mistakes} lỗi, tổng EV mất ${money(S.stats.evLoss)}.`,
+  };
+  render();
+}
+
+function defaultRaise(h: Hand): number {
+  const L = h.legal();
+  if (!L.canRaise) return 0;
+  if (h.street === 0) {
+    const vol = h.log.some(a => a.street === 0 && (a.type === 'raise' || a.type === 'bet'));
+    return clampRaise(h, vol ? h.currentBet * 2.5 : h.bb * 2.2);
+  }
+  return clampRaise(h, potFraction(h, 0.5));
+}
+function clampRaise(h: Hand, to: number): number {
+  const L = h.legal();
+  const unit = h.bb / 10;
+  return Math.max(L.minTo, Math.min(L.maxTo, Math.round(to / unit) * unit));
+}
+function potFraction(h: Hand, f: number): number {
+  const L = h.legal();
+  return h.currentBet + f * (h.pot + L.toCall);
+}
+
+// ---------------- drill mode ----------------
+/** Build a cash-game training spot (6-max, chosen depth). */
+function makeCashDrill(kind: DrillKind, cfg: DrillConfig): { h: Hand; hero: number } | null {
+  const n = 6, D = cfg.cashDepth;
+  const h = new Hand({ stacks: new Array(n).fill(D * CASH_BB), button: Math.floor(rng() * n), sb: CASH_BB / 2, bb: CASH_BB, ante: 0, rng });
+  const order: number[] = [];
+  for (let k = 0; k < n; k++) order.push((h.bbSeat + 1 + k) % n);
+  const pos = h.positionNames();
+  const want = (seat: number) => !cfg.position || pos[seat] === cfg.position;
+  const foldTo = (seat: number) => { while (!h.finished && h.toAct !== seat) h.act({ type: 'fold' }); return !h.finished && h.toAct === seat; };
+  const pick = <T,>(a: T[]) => a[Math.floor(rng() * a.length)];
+  const openTo = (seat: number) => (seat === h.sbSeat ? 3 : 2.5) * CASH_BB;
+  if (kind === 'cash-rfi') {
+    const c = order.slice(0, 5).filter(want);
+    if (!c.length) return null;
+    const hero = pick(c);
+    return foldTo(hero) ? { h, hero } : null;
+  }
+  if (kind === 'cash-bvb') {
+    const heroSB = cfg.position ? cfg.position === 'SB' : rng() < 0.5;
+    if (cfg.position && cfg.position !== 'SB' && cfg.position !== 'BB') return null;
+    if (heroSB) return foldTo(h.sbSeat) ? { h, hero: h.sbSeat } : null;
+    if (!foldTo(h.sbSeat)) return null;
+    h.act({ type: 'raise', to: openTo(h.sbSeat) });
+    return !h.finished && h.toAct === h.bbSeat ? { h, hero: h.bbSeat } : null;
+  }
+  if (kind === 'cash-vsopen') {
+    const c = order.slice(1).filter(want);
+    if (!c.length) return null;
+    const hero = pick(c);
+    const opener = pick(order.slice(0, order.indexOf(hero)).filter(x => x !== h.bbSeat));
+    if (opener === undefined || !foldTo(opener)) return null;
+    h.act({ type: 'raise', to: openTo(opener) });
+    return foldTo(hero) ? { h, hero } : null;
+  }
+  // cash-vs3bet: hero opens, someone behind 3bets, everyone else folds
+  const c = order.slice(0, 5).filter(want);
+  if (!c.length) return null;
+  const hero = pick(c);
+  const k = order.indexOf(hero);
+  const m = k + 1 + Math.floor(rng() * (n - 1 - k));
+  if (!foldTo(hero)) return null;
+  h.act({ type: 'raise', to: openTo(hero) });
+  const tb = order[m];
+  if (!foldTo(tb)) return null;
+  const ip = (s1: number, s2: number) => ((s1 - h.button - 1 + n) % n) > ((s2 - h.button - 1 + n) % n);
+  const T = Math.min(D, (ip(tb, hero) ? 3 : 4) * (openTo(hero) / CASH_BB));
+  h.act({ type: 'raise', to: Math.min(h.legal().maxTo, Math.round(T * CASH_BB)) });
+  return foldTo(hero) ? { h, hero } : null;
+}
+
+function setupDrillHand(kind: DrillKind, h: Hand, hero: number) {
+  const n = h.n;
+  newDealKey();
+  S.drillMsg = '';
+  S.drillAnswered = false;
+  S.lastFeedback = null;
+  S.drillKind = kind;
+  S.hand = h;
+  S.heroSeat = hero;
+  S.names = Array.from({ length: n }, (_, i) => (i === hero ? 'Bạn' : BOT_NAMES[(i - (i > hero ? 1 : 0)) % BOT_NAMES.length]));
+  const sl = DRILL_SLOTS[n];
+  S.slots = Array.from({ length: n }, (_, i) => sl[(i - hero + n) % n]);
+  S.ghosts = [];
+  S.handOver = false;
+  S.resultText = '';
+  S.waitingHero = true;
+  S.advice = null;
+  S.showHint = false;
+}
+
+function newDrill() {
+  clearTimeout(S.timer);
+  S.mode = 'drill';
+  S.modal = null;
+  const cfg = S.drillCfg;
+  const kinds = (cfg.kinds.length ? cfg.kinds : ['pf-open', 'pf-call', 'pre-open', 'pre-vsraise']) as DrillKind[];
+  const L0 = LEVELS[0];
+  for (let attempt = 0; attempt < 3000; attempt++) {
+    const kind = kinds[Math.floor(rng() * kinds.length)];
+    if (kind.startsWith('cash')) {
+      const made = makeCashDrill(kind, cfg);
+      if (!made) continue;
+      setupDrillHand(kind, made.h, made.hero);
+      S.advice = advise(made.h, made.hero, ctxNow());
+      S.solving = false;
+      render();
+      return;
+    }
+    const n = cfg.players || 3 + Math.floor(rng() * 4);
+    const deep = kind.startsWith('pre');
+    const lo = deep ? Math.max(cfg.minBB, 12) : Math.max(cfg.minBB, 2);
+    const hi = deep ? Math.max(cfg.maxBB, 16) : Math.min(cfg.maxBB, 25);
+    if (lo > hi) continue;
+    const stacks = Array.from({ length: n }, () => Math.round((lo + rng() * (hi - lo)) * 2) / 2 * L0.bb);
+    const button = Math.floor(rng() * n);
+    const h = new Hand({ stacks, button, sb: L0.sb, bb: L0.bb, ante: L0.ante, rng });
+    const order: number[] = [];
+    let cur = h.toAct;
+    for (let k = 0; k < n; k++) { order.push(cur); cur = (cur + 1) % n; }
+    const pos = h.positionNames();
+    const foldTo = (seat: number) => { while (!h.finished && h.toAct !== seat) h.act({ type: 'fold' }); return !h.finished && h.toAct === seat; };
+    const wantPos = (seat: number) => !cfg.position || pos[seat] === cfg.position;
+    let hero: number;
+    if (kind === 'pf-open' || kind === 'pre-open') {
+      const candidates = order.filter(x => x !== h.bbSeat && wantPos(x));
+      if (!candidates.length) continue;
+      hero = candidates[Math.floor(rng() * candidates.length)];
+      if (!foldTo(hero)) continue;
+      if (regimeOf(h, hero) !== (kind === 'pf-open' ? 'pushfold' : 'preflop')) continue;
+    } else {
+      const heroCands = order.slice(1).filter(wantPos);
+      if (!heroCands.length) continue;
+      hero = heroCands[Math.floor(rng() * heroCands.length)];
+      const hi2 = order.indexOf(hero);
+      const openers = order.slice(0, hi2).filter(x => x !== h.bbSeat);
+      if (!openers.length) continue;
+      const opener = openers[Math.floor(rng() * openers.length)];
+      if (!foldTo(opener)) continue;
+      if (regimeOf(h, opener) !== (kind === 'pf-call' ? 'pushfold' : 'preflop')) continue;
+      const L = h.legal();
+      const size = opener === h.sbSeat && n > 2 ? 3 : 2.2;
+      h.act({ type: 'raise', to: kind === 'pf-call' ? L.maxTo : Math.min(L.maxTo, Math.round(size * h.bb)) });
+      if (!foldTo(hero)) continue;
+    }
+    newDealKey();
+    S.drillMsg = '';
+    S.drillAnswered = false;
+    S.lastFeedback = null;
+    S.drillKind = kind;
+    S.hand = h;
+    S.heroSeat = hero;
+    S.names = Array.from({ length: n }, (_, i) => (i === hero ? 'Bạn' : BOT_NAMES[(i - (i > hero ? 1 : 0)) % BOT_NAMES.length]));
+    const sl = DRILL_SLOTS[n];
+    S.slots = Array.from({ length: n }, (_, i) => sl[(i - hero + n) % n]);
+    S.ghosts = [];
+    S.handOver = false;
+    S.resultText = '';
+    S.waitingHero = true;
+    S.advice = null;
+    S.showHint = false;
+    S.solving = true;
+    render();
+    prepareHand(h, payoutsNow()).then(() => {
+      if (S.hand !== h) return;
+      S.advice = advise(h, hero, { payouts: payoutsNow(), rng });
+      S.solving = false;
+      render();
+    });
+    return;
+  }
+  S.hand = null;
+  S.drillMsg = 'Không tạo được tình huống với tuỳ chỉnh này. Push/fold cần stack ≤15bb, spot 15–50bb cần stack trên 15bb, và vị trí phải có ở số người đã chọn (ví dụ bàn 3 người không có UTG).';
+  render();
+}
+
+function revealDrill(a: Action) {
+  const h = S.hand!;
+  const L = h.legal();
+  const words = a.type === 'fold' ? 'Bạn fold' : a.type === 'call' ? 'Bạn call' : (a.to ?? 0) >= L.maxTo ? 'Bạn all-in' : `Bạn raise ${bbFmt(a.to ?? 0)}`;
+  const opener = [...h.log].reverse().find(x => x.street === 0 && x.type === 'raise' && x.seat !== S.heroSeat);
+  void opener;
+  // bot cards in drills are random (not drawn from their range), so they stay hidden
+  S.resultText = words;
+}
+
+// ---------------- rendering ----------------
+function render() {
+  const reviewRec = S.mode === 'review' && S.reviewId !== null ? S.histList.find(r => r.id === S.reviewId) ?? null : null;
+  S.viewBB = reviewRec ? reviewRec.bb : null;
+  const h = S.hand;
+  let main = '', side = '';
+  if (S.mode === 'review') {
+    main = reviewMainHTML(reviewRec);
+    side = reviewSideHTML(reviewRec);
+  } else {
+    if (S.mode === 'cash' && (S.cashSetup || !S.cash)) {
+      main = cashSetupHTML();
+      side = statsHTML();
+    } else {
+      main = `${infoBar()}${h ? tableHTML(h, liveView()) : ''}${actionsHTML()}`;
+      side = `${trainerHTML()}${S.mode === 'cash' ? cashSessionHTML() + logHTML() : S.mode === 'tour' ? logHTML() : drillConfigHTML()}`;
+    }
+  }
+  app.innerHTML = `
+    <div class="app">
+      <div class="topbar">
+        <div class="brand">GTO Trainer<small>NLH 6-max</small></div>
+        <div class="tabs">
+          <button data-act="mode-tour" class="${S.mode === 'tour' ? 'on' : ''}">Giải đấu</button>
+          <button data-act="mode-cash" class="${S.mode === 'cash' ? 'on' : ''}">Cash</button>
+          <button data-act="mode-drill" class="${S.mode === 'drill' ? 'on' : ''}">Luyện</button>
+          <button data-act="mode-review" class="${S.mode === 'review' ? 'on' : ''}">Xem lại</button>
+        </div>
+        <button class="icon-btn" data-act="settings" aria-label="Cài đặt" title="Cài đặt">⚙</button>
+      </div>
+      <div class="main">${main}</div>
+      <div class="side">${side}</div>
+    </div>
+    ${S.settingsOpen ? settingsHTML() : ''}
+    ${S.modal ? `<div class="modal-bg"><div class="modal"><h2>${S.modal.title}</h2><div class="big">${S.modal.big}</div><div class="note">${S.modal.text}</div>
+      <button class="btn primary" data-act="new-tour">Giải mới</button><button class="btn" data-act="modal-review">Xem lại các ván</button></div></div>` : ''}
+  `;
+  document.body.classList.toggle('two-color', !S.set.fourColor);
+  syncDock();
+  const log = $('.log'); if (log) log.scrollTop = log.scrollHeight;
+  const slider = $<HTMLInputElement>('#raise-slider');
+  if (slider) slider.addEventListener('input', () => { S.raiseTo = Number(slider.value); updateRaiseLabels(); });
+}
+
+interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
+function liveView(): TableView {
+  const v: TableView = { names: S.names, slots: S.slots, ghosts: S.ghosts, heroSeat: S.heroSeat, revealAll: false, resultText: S.resultText };
+  if (S.mode === 'cash' && S.cash) {
+    v.badges = S.cash.table.seats.map((x, i) => {
+      const l = hudLine(x.hud);
+      const prof = PROFILE_INFO[x.profile as Profile];
+      const tag = i === S.heroSeat ? '' : `<span class="ptag" style="--pc:${prof.color}">${prof.short}</span>`;
+      const hud = l.hands ? `<span class="hud">${l.vpip.toFixed(0)}/${l.pfr.toFixed(0)}/${l.threeBet.toFixed(0)} · ${l.hands}</span>` : '';
+      return tag + hud;
+    });
+  }
+  return v;
+}
+
+function infoBar(): string {
+  const h = S.hand;
+  if (!h) return '';
+  if (S.mode === 'cash' && S.cash) {
+    const c = S.cash;
+    const hands = c.table.handNo;
+    const net = c.net.length ? c.net[c.net.length - 1] : 0;
+    return `<div class="infobar"><span>Cash <b>${c.depth}bb</b> · blinds <b>0.5/1bb</b> · không rake</span>
+      <span>Ván <b>${hands + (S.handOver ? 0 : 1)}</b></span>
+      <span>Bạn <b class="${net >= 0 ? 'pos' : 'neg'}">${net >= 0 ? '+' : ''}${net.toFixed(1)}bb</b>${hands ? ` · <b>${(net / hands * 100).toFixed(1)}</b> bb/100` : ''}</span></div>`;
+  }
+  if (isCashDrill()) {
+    return `<div class="infobar"><span>Cash <b>${S.drillCfg.cashDepth}bb</b> · blinds <b>0.5/1bb</b> · 6-max</span></div>`;
+  }
+  if (S.mode === 'drill') {
+    return `<div class="infobar"><span>Blinds <b>${h.sb / 1000}K/${h.bb / 1000}K</b> · BB ante <b>${h.ante / 1000}K</b></span><span>Còn <b>${h.n}</b> người · payout ${PAYOUTS.slice(0, h.n).map(p => p * 100 + '%').join('/')}</span></div>`;
+  }
+  const t = S.t!;
+  const L = t.levelInfo;
+  const alive = t.players.filter(p => p.place === null || h.n > 0);
+  const st = t.seatMap.map(i => t.players[i].stack);
+  const eq = icm(h.finished ? st : h.startStacks, PAYOUTS.slice(0, h.n));
+  const heroEq = S.heroSeat >= 0 ? eq[S.heroSeat] * PRIZE_POOL : 0;
+  void alive;
+  return `<div class="infobar">
+    <span>Level <b>${t.level + 1}</b> · <b>${fmtK(L.sb)}/${fmtK(L.bb)}</b> ante <b>${fmtK(L.ante)}</b></span>
+    <span>Ván <b>${t.handNo + (S.handOver ? 0 : 1)}</b> · còn <b>${h.n}</b> người</span>
+    <span>ICM của bạn <b>${money(heroEq)}</b></span>
+  </div>`;
+}
+const fmtK = (x: number) => (x >= 1000 ? (x / 1000).toString().replace(/\.0+$/, '') + 'K' : String(x));
+
+function tableHTML(h: Hand, v: TableView): string {
+  const pos = h.positionNames();
+  const live = S.mode !== 'review';
+  const seats: string[] = [];
+  const felt: string[] = [];
+  // most recent action on the table (older labels are dimmed)
+  let latest = -1;
+  for (let i = h.log.length - 1; i >= 0; i--) { const t = h.log[i].type; if (t !== 'post-sb' && t !== 'post-bb' && t !== 'post-ante') { latest = i; break; } }
+  for (let s = 0; s < h.n; s++) {
+    const slotIdx = v.slots[s];
+    const slot = SLOTS[slotIdx];
+    const hero = s === v.heroSeat;
+    const r = h.result;
+    const isWinner = !!r && r.pots.some(p => p.winners.includes(s));
+    const showCards = hero || (r && r.shown[s] && r.shown.filter(Boolean).length > 1) || v.revealAll;
+    const cards = h.folded[s] && !hero && !v.revealAll ? '' : h.hole[s].map(c => cardHTML(showCards ? c : null, showCards ? dealCls(c) : '')).join('');
+    const la = lastAction(h, s);
+    let label = '';
+    if (la && !hero) {
+      const key = `${S.dealKey}:a${la.logIdx}`;
+      const fresh = live && S.set.actionFx && !S.seenActs.has(key);
+      if (live) S.seenActs.add(key);
+      const text = la.kind === 'allin' ? 'ALL-IN' : la.kind.toUpperCase();
+      const amt = (la.kind === 'call' || la.kind === 'bet' || la.kind === 'raise' || la.kind === 'allin') && la.to > 0 ? ` <b>${amountHTML(la.to)}</b>` : '';
+      label = `<div class="alabel a-${la.kind}${fresh ? ' pop' : ''}${la.logIdx !== latest ? ' old' : ''}">${text}${amt}</div>`;
+    }
+    const topSeat = slot.y < 15;
+    const cls = ['seat', slot.x < 30 ? 'side-l' : slot.x > 70 ? 'side-r' : '', topSeat ? 'top' : '', hero ? 'hero' : '', h.folded[s] ? 'folded' : '',
+      h.toAct === s ? 'toact' : '', isWinner ? 'winner' : '', h.allIn[s] && !h.folded[s] ? 'allin' : ''].join(' ');
+    const labelSlot = hero ? '' : `<div class="alabel-slot">${label}</div>`;
+    seats.push(`<div class="${cls}" style="left:${slot.x}%;top:${slot.y}%">
+      ${topSeat ? '' : labelSlot}
+      <div class="cards">${cards}</div>
+      <div class="plate">${posToken(pos[s])}
+        <div class="nm">${v.names[s]}</div>${v.badges?.[s] ? `<div class="badges">${v.badges[s]}</div>` : ''}<div class="stk">${h.stacks[s] === 0 && h.allIn[s] && !h.finished ? 'All-in' : bbFmt(h.stacks[s])}</div></div>
+      ${topSeat ? labelSlot : ''}
+    </div>`);
+    // bet chip on the felt (or the chip sliding into the pot at the end of a street)
+    const collect = live && S.collect;
+    const amount = collect ? collect[s] : !h.finished ? h.streetBet[s] : 0;
+    if (amount > 0) {
+      const p = CHIP_POS[slotIdx];
+      felt.push(`<div class="chipbet${collect ? ' collect' : ''}" style="left:${p.x}%;top:${p.y}%"><i class="coin"></i>${amountHTML(amount)}</div>`);
+    }
+    if (h.button === s) {
+      const p = DEALER_POS[slotIdx];
+      felt.push(`<div class="dchip" style="left:${p.x}%;top:${p.y}%">D</div>`);
+    }
+  }
+  for (const g of v.ghosts) {
+    const slot = SLOTS[g.slot];
+    seats.push(`<div class="seat ghost" style="left:${slot.x}%;top:${slot.y}%"><div class="cards"></div><div class="plate"><div class="nm">${g.name}</div><div class="stk">${g.text}</div></div></div>`);
+  }
+  const board = h.board.map((c, i) => cardHTML(c, `${dealCls(c)} b${i}`)).join('');
+  return `<div class="table-wrap">
+    <div class="felt"></div>
+    <div class="center">
+      <div class="board">${board}</div>
+      <div class="pot"><span>Pot</span> <b>${amountHTML(h.pot)}</b>${!h.finished ? `<em>${STREET_NAMES[h.street]}</em>` : ''}</div>
+      ${v.resultText ? `<div class="result-line">${v.resultText}</div>` : ''}
+    </div>
+    ${felt.join('')}
+    ${seats.join('')}
+  </div>`;
+}
+
+function actionsHTML(): string {
+  const h = S.hand;
+  if (!h) return '';
+  if (S.mode === 'drill') {
+    if (S.drillAnswered) return `<div class="actions"><button class="btn primary" data-act="next-drill">Tình huống tiếp →</button></div>`;
+    const hc = className(classOf(h.hole[S.heroSeat][0], h.hole[S.heroSeat][1]));
+    const pos = h.positionNames();
+    const opener = [...h.log].reverse().find(a => a.street === 0 && a.type === 'raise' && a.seat !== S.heroSeat);
+    const q = opener
+      ? `${S.names[opener.seat]} (${pos[opener.seat]}) ${opener.allIn ? 'all-in ' + bbFmt(opener.to) : 'raise ' + bbFmt(opener.to)}. Bạn cầm <b>${hc}</b> ở ${pos[S.heroSeat]}, stack ${bbFmt(h.stacks[S.heroSeat] + h.streetBet[S.heroSeat])}.`
+      : `Mọi người fold tới bạn. Bạn cầm <b>${hc}</b> ở ${pos[S.heroSeat]}, stack ${bbFmt(h.stacks[S.heroSeat] + h.streetBet[S.heroSeat])}.`;
+    if (S.solving || !S.advice) return `<div class="actions"><div class="drill-q">${q}</div><div class="waiting">Đang giải spot…</div></div>`;
+    const opts = [...S.advice.options].sort((x, y) => (x.key === 'fold' ? -1 : y.key === 'fold' ? 1 : 0));
+    const cls = (k: string) => (k === 'fold' ? 'fold' : k === 'call' ? 'call' : 'raise');
+    return `<div class="actions"><div class="drill-q">${q}</div><div class="row">
+      ${opts.map((o, i) => `<button class="btn ${cls(o.key)}" data-opt="${i}">${o.key === 'raise' ? 'Raise' : o.label}${o.key === 'raise' || o.key === 'allin' ? `<small>${bbFmt(o.action.to ?? 0)}</small>` : o.key === 'call' ? `<small>${bbFmt(h.legal().toCall)}</small>` : ''}</button>`).join('')}
+    </div></div>`;
+  }
+  if (S.solving) return `<div class="actions"><div class="waiting">${h.street >= 2 ? 'Đang giải turn/river (heads-up)…' : 'Đang giải các spot preflop của ván này…'}</div></div>`;
+  if (S.handOver) {
+    const over = S.mode === 'tour' && !!S.t?.isOver();
+    return `<div class="actions"><button class="btn primary" data-act="next-hand">${over ? 'Xem kết quả' : 'Ván tiếp →'}${S.set.autoNext && !over ? `<small>tự sang sau ${S.set.autoNext} giây</small>` : ''}</button></div>`;
+  }
+  if (!S.waitingHero) return `<div class="actions"><div class="waiting">${S.names[h.toAct] ?? ''} đang suy nghĩ…</div></div>`;
+  const L = h.legal();
+  const sizes = sizePresets(h);
+  const raiseLabel = S.raiseTo >= L.maxTo ? 'All-in' : L.isBet ? 'Bet' : 'Raise';
+  const compact = window.matchMedia('(max-width: 959px)').matches;
+  if (compact && L.canRaise && !S.sizingOpen) {
+    return `<div class="actions"><div class="row">
+      ${L.canFold ? '<button class="btn fold" data-act="fold">Fold</button>' : ''}
+      ${L.canCheck ? '<button class="btn call" data-act="check">Check</button>' : `<button class="btn call" data-act="call">Call<small>${bbFmt(L.toCall)}</small></button>`}
+      <button class="btn raise" data-act="sizing-open">${L.isBet ? 'Bet' : 'Raise'} ▴<small>chọn size</small></button>
+    </div></div>`;
+  }
+  if (compact && L.canRaise && S.sizingOpen) {
+    return `<div class="actions"><div class="sizes">${sizes.map(p => `<button data-size="${p.to}" class="${Math.abs(p.to - S.raiseTo) < 1 ? 'on' : ''}">${p.label}</button>`).join('')}</div>
+      <div class="slider"><input id="raise-slider" type="range" min="${L.minTo}" max="${L.maxTo}" step="${h.bb / 10}" value="${S.raiseTo}"><output id="raise-out">${bbFmt(S.raiseTo)}</output></div>
+      <div class="row"><button class="btn" data-act="sizing-close">Huỷ</button>
+      <button class="btn raise" data-act="raise" id="raise-btn">${raiseLabel}<small id="raise-small">${bbFmt(S.raiseTo)}</small></button></div></div>`;
+  }
+  return `<div class="actions">
+    ${L.canRaise ? `<div class="sizes">${sizes.map(p => `<button data-size="${p.to}" class="${Math.abs(p.to - S.raiseTo) < 1 ? 'on' : ''}">${p.label}</button>`).join('')}</div>
+    <div class="slider"><input id="raise-slider" type="range" min="${L.minTo}" max="${L.maxTo}" step="${h.bb / 10}" value="${S.raiseTo}"><output id="raise-out">${bbFmt(S.raiseTo)}</output></div>` : ''}
+    <div class="row">
+      ${L.canFold ? '<button class="btn fold" data-act="fold">Fold</button>' : ''}
+      ${L.canCheck ? '<button class="btn call" data-act="check">Check</button>' : `<button class="btn call" data-act="call">Call<small>${bbFmt(L.toCall)}</small></button>`}
+      ${L.canRaise ? `<button class="btn raise" data-act="raise" id="raise-btn">${raiseLabel}<small id="raise-small">${bbFmt(S.raiseTo)}</small></button>` : ''}
+    </div>
+  </div>`;
+}
+
+function updateRaiseLabels() {
+  const h = S.hand!; const L = h.legal();
+  const out = $('#raise-out'); if (out) out.textContent = bbFmt(S.raiseTo);
+  const sm = $('#raise-small'); if (sm) sm.textContent = bbFmt(S.raiseTo);
+  const btn = $('#raise-btn');
+  if (btn && btn.firstChild) btn.firstChild.textContent = S.raiseTo >= L.maxTo ? 'All-in' : L.isBet ? 'Bet' : 'Raise';
+  app.querySelectorAll<HTMLButtonElement>('.sizes button').forEach(b => b.classList.toggle('on', Math.abs(Number(b.dataset.size) - S.raiseTo) < 1));
+}
+
+function sizePresets(h: Hand): { label: string; to: number }[] {
+  const L = h.legal();
+  const list: { label: string; to: number }[] = [];
+  if (h.street === 0) {
+    const opened = h.log.some(a => a.street === 0 && (a.type === 'raise' || a.type === 'bet'));
+    if (!opened) for (const x of [2, 2.2, 2.5, 3]) list.push({ label: `${x}bb`, to: clampRaise(h, x * h.bb) });
+    else for (const x of [2.2, 2.5, 3]) list.push({ label: `${x}x`, to: clampRaise(h, x * h.currentBet) });
+  } else {
+    for (const [lab, f] of [['⅓', 1 / 3], ['½', 0.5], ['¾', 0.75], ['Pot', 1]] as [string, number][]) list.push({ label: lab, to: clampRaise(h, potFraction(h, f)) });
+  }
+  list.push({ label: 'All-in', to: L.maxTo });
+  // dedupe
+  return list.filter((p, i) => list.findIndex(q => q.to === p.to) === i);
+}
+
+function adviceHTML(a: Advice, heroClass: number): string {
+  const best = a.options.reduce((m, o) => (o.freq > m.freq ? o : m), a.options[0]);
+  const u = unitOf(a);
+  const ex = a.exploit;
+  return `<div class="strat">${a.options.map(o => `<span class="${o === best ? 'best' : ''}">${o.label} ${(o.freq * 100).toFixed(0)}%${o.ev !== undefined ? ` · ${fmtEV(o.ev, u)}` : ''}</span>`).join('')}</div>
+    <div class="m" style="margin-top:6px">${a.source === 'solver' ? 'Solver · ' : ''}${a.note}</div>
+    ${ex ? `<div class="exploit"><b>Khai thác:</b> ${ex.note}${ex.evs.length ? `<div class="m">EV trước đội hình bàn: ${ex.evs.map(e => `${e.label} ${fmtEV(e.ev, 'bb')}`).join(' · ')}</div>` : ''}</div>` : ''}
+    ${a.layers ? gridHTML(a.layers, heroClass, a.restLabel ?? 'Fold', a.present) : ''}`;
+}
+
+function gridHTML(layers: GridLayer[], me: number, rest = 'Fold', present?: Float64Array): string {
+  const cells: string[] = [];
+  for (let i = 0; i < 169; i++) {
+    // stacked horizontal bar: each layer's share, remainder = fold
+    let acc = 0;
+    const stops: string[] = [];
+    const tip: string[] = [];
+    for (const L of layers) {
+      const f = Math.max(0, Math.min(1, L.freq[i]));
+      if (f < 0.01) continue;
+      stops.push(`${L.color} ${(acc * 100).toFixed(0)}% ${((acc + f) * 100).toFixed(0)}%`);
+      tip.push(`${L.label} ${(f * 100).toFixed(0)}%`);
+      acc += f;
+    }
+    if (acc < 0.99) stops.push(`#18241f ${(acc * 100).toFixed(0)}% 100%`);
+    const bg = `linear-gradient(90deg, ${stops.join(', ')})`;
+    const dim = present && !present[i] ? ';opacity:.18' : '';
+    cells.push(`<div class="${i === me ? 'me' : ''}" style="background:${bg}${dim}" title="${className(i)} ${tip.join(', ') || rest}">${className(i)}</div>`);
+  }
+  const legend = layers.map(L => {
+    const pct = Array.from(L.freq).reduce((a, f, i) => a + f * comboCount(i), 0) / 1326;
+    return `<span><i style="background:${L.color}"></i>${L.label} ${(pct * 100).toFixed(1)}%</span>`;
+  }).join('');
+  return `<div style="margin-top:10px"><div class="grid13">${cells.join('')}</div>
+    <div class="legend"><span class="keys">${legend}<span><i style="background:#18241f"></i>${rest}</span></span><span>${present ? 'Ô mờ = ngoài range · ' : ''}Viền trắng = tay của bạn</span></div></div>`;
+}
+function comboCount(i: number) { const r = Math.floor(i / 13), c = i % 13; return r === c ? 6 : r < c ? 4 : 12; }
+
+function cashSetupHTML(): string {
+  const c = S.cashCfg;
+  const opts: [string, string][] = [['gto', 'GTO'], ['nit', 'Nit (quá chặt)'], ['station', 'Calling station'], ['maniac', 'Maniac'], ['random', 'Ngẫu nhiên']];
+  const saved = loadCashSession();
+  return `<div class="panel cash-setup"><h3>Bàn cash 6-max</h3>
+    <div class="note" style="margin-bottom:12px">Bạn ngồi với 5 bot, blinds 0.5/1bb, không rake, tự top-up về stack đầu khi thấp hơn. Bot GTO dùng range preflop giải sẵn và solver turn/river; các kiểu khác lệch khỏi GTO theo cách riêng để bạn luyện khai thác.</div>
+    <div class="cfg">
+      <div class="cfg-row"><span>Stack</span><select data-cash="depth">${[50, 100, 200].map(d => `<option value="${d}" ${c.depth === d ? 'selected' : ''}>${d}bb</option>`).join('')}</select></div>
+      ${BOT_NAMES.map((nm, i) => `<div class="cfg-row"><span>${nm}</span><select data-cash="p${i}">${opts.map(([v, l]) => `<option value="${v}" ${c.profiles[i] === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`).join('')}
+    </div>
+    <button class="btn primary" data-act="cash-start" style="margin-top:14px;width:100%">Bắt đầu phiên mới</button>
+    ${saved && S.cash ? `<button class="btn" data-act="cash-resume" style="margin-top:8px;width:100%">Quay lại phiên đang chơi</button>` : ''}
+    <div class="ptypes">${(['gto', 'nit', 'station', 'maniac'] as Profile[]).map(p => `<div><span class="ptag" style="--pc:${PROFILE_INFO[p].color}">${PROFILE_INFO[p].short}</span> ${PROFILE_INFO[p].exploit}</div>`).join('')}</div>
+  </div>`;
+}
+
+function lineChart(series: { values: number[]; color: string; label: string }[]): string {
+  const all = series.flatMap(x => x.values);
+  if (Math.max(...series.map(x => x.values.length)) < 2) return '<div class="empty">Chơi vài ván để thấy biểu đồ.</div>';
+  const W = 320, H = 120, n = Math.max(...series.map(x => x.values.length));
+  const lo = Math.min(0, ...all), hi = Math.max(0, ...all);
+  const span = hi - lo || 1;
+  const X = (i: number) => (i / Math.max(1, n - 1)) * W;
+  const Y = (v: number) => H - ((v - lo) / span) * H;
+  const paths = series.map(x => `<path d="${x.values.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join('')}" fill="none" stroke="${x.color}" stroke-width="2" vector-effect="non-scaling-stroke"/>`).join('');
+  return `<div class="chart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}" stroke="#3a4d45" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>${paths}</svg>
+    <div class="legend"><span class="keys">${series.map(x => `<span><i style="background:${x.color}"></i>${x.label} ${x.values.length ? (x.values[x.values.length - 1] >= 0 ? '+' : '') + x.values[x.values.length - 1].toFixed(1) + 'bb' : ''}</span>`).join('')}</span><span>${hi.toFixed(0)} / ${lo.toFixed(0)}bb</span></div></div>`;
+}
+
+function cashSessionHTML(): string {
+  const c = S.cash;
+  if (!c) return '';
+  const hands = c.table.handNo;
+  const net = c.net.length ? c.net[c.net.length - 1] : 0, ev = c.ev.length ? c.ev[c.ev.length - 1] : 0;
+  const per = (x: number) => (hands ? (x / hands) * 100 : 0).toFixed(1);
+  const rows = c.table.seats.map((x, i) => {
+    const l = hudLine(x.hud);
+    const prof = PROFILE_INFO[x.profile as Profile];
+    const nb = c.table.netBB(i);
+    return `<tr><td>${x.name}${i === 0 ? '' : ` <span class="ptag" style="--pc:${prof.color}">${prof.short}</span>`}</td><td class="num">${l.vpip.toFixed(0)}</td><td class="num">${l.pfr.toFixed(0)}</td><td class="num">${l.threeBet.toFixed(0)}</td><td class="num">${l.af.toFixed(1)}</td><td class="num ${nb >= 0 ? 'pos' : 'neg'}">${nb >= 0 ? '+' : ''}${nb.toFixed(0)}</td></tr>`;
+  }).join('');
+  return `<div class="panel"><h3><span class="grow">Phiên cash</span><button class="chip-toggle" data-act="cash-new">Bàn mới</button></h3>
+    <div class="stats"><div><b>${hands}</b><span>Ván</span></div><div><b class="${net >= 0 ? 'pos' : 'neg'}">${per(net)}</b><span>bb/100</span></div><div><b>${per(ev)}</b><span>All-in EV</span></div><div><b>${net >= 0 ? '+' : ''}${net.toFixed(0)}</b><span>bb</span></div></div>
+    ${lineChart([{ values: c.net, color: '#4fd1a5', label: 'Thắng thua' }, { values: c.ev, color: '#e6b450', label: 'All-in EV' }])}
+    <div class="scroll" style="margin-top:10px"><table class="stt"><thead><tr><th>Người chơi</th><th class="num">VPIP</th><th class="num">PFR</th><th class="num">3bet</th><th class="num">AF</th><th class="num">bb</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="note" style="margin-top:6px">HUD trên ghế: VPIP/PFR/3bet · số ván. All-in EV thay kết quả các ván all-in trước river bằng phần equity kỳ vọng.</div>
+    <div class="sim"><button class="btn" data-act="cash-sim" ${S.simText.startsWith('Đang') ? 'disabled' : ''}>Kiểm tra bot: mô phỏng 1.000 ván bot đấu bot</button>${S.simText ? `<div class="note">${S.simText}</div>` : ''}</div>
+  </div>`;
+}
+
+async function runCashSim() {
+  const c = S.cash;
+  if (!c) return;
+  const profiles = c.table.seats.map(x => x.profile as Profile);
+  profiles[0] = 'gto';
+  S.simText = 'Đang mô phỏng…';
+  render();
+  await new Promise(r => setTimeout(r, 30));
+  const total = 1000, chunk = 100;
+  const sums = profiles.map(() => ({ bb: 0, ev: 0 }));
+  for (let done = 0; done < total; done += chunk) {
+    const r = simulateCash(profiles, chunk, c.depth, rng);
+    r.seats.forEach((x, i) => { sums[i].bb += x.bb100 * chunk / 100; sums[i].ev += x.ev100 * chunk / 100; });
+    S.simText = `Đang mô phỏng… ${done + chunk}/${total} ván`;
+    if (S.mode === 'cash') { const el = $('.sim .note'); if (el) el.textContent = S.simText; }
+    await new Promise(r2 => setTimeout(r2, 0));
+  }
+  S.simText = `Kết quả ${total} ván (bb/100, ghế "Bạn" do bot GTO chơi): ` + profiles.map((p, i) => `${c.table.seats[i].name} [${PROFILE_INFO[p].short}] ${(sums[i].ev / total * 100).toFixed(0)}`).join(' · ') + '. Mẫu ngắn nên dao động lớn (±30bb/100); xu hướng cần thấy: bot GTO thắng các kiểu bot còn lại.';
+  render();
+}
+
+function trainerHTML(): string {
+  if (isPlay() && !S.set.trainer) {
+    return `<div class="panel"><h3>Trainer</h3><div class="empty">Trainer đang tắt. Bật lại ở thanh trên để chấm từng quyết định.</div></div>`;
+  }
+  const h = S.hand;
+  let hint = '';
+  if (S.waitingHero && h) {
+    if (S.showHint && S.advice) hint = `<div class="fb info"><div class="t">Gợi ý</div>${adviceHTML(S.advice, classOf(h.hole[S.heroSeat][0], h.hole[S.heroSeat][1]))}</div>`;
+    else hint = `<button class="btn" data-act="hint" ${S.advice ? '' : 'disabled'}>${S.advice ? 'Xem gợi ý GTO' : 'Đang tính…'}</button>`;
+  }
+  const fb = S.lastFeedback;
+  const fbHTML = fb ? `<div class="fb ${fb.grade}">
+      <div class="t">${fb.title}</div>
+      <div class="m">Ván ${fb.handNo} · ${STREET_NAMES[fb.street]} · ${fb.position} · ${fb.handName} · bạn chọn <b>${fb.chosen}</b></div>
+      ${adviceHTML(fb.advice, fb.advice.handClass)}
+    </div>` : `<div class="empty">Chưa có quyết định nào. Mỗi lần bạn hành động, trainer sẽ chấm ở đây.</div>`;
+  const cashView = S.mode === 'cash' || isCashDrill();
+  const st = cashView ? S.statsBB : S.stats;
+  const hist = S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
+  return `<div class="panel"><h3><span class="grow">Trainer</span></h3>
+    <div style="display:grid;gap:10px">${hint}${fbHTML}</div></div>
+    <div class="panel"><h3>Phiên luyện</h3>
+      <div class="stats"><div><b>${st.graded}</b><span>Đã chấm</span></div><div><b>${st.graded ? Math.round(st.good / st.graded * 100) : 0}%</b><span>Chuẩn</span></div><div><b>${st.mistakes}</b><span>Lỗi</span></div><div><b>${cashView ? st.evLoss.toFixed(1) + 'bb' : money(st.evLoss)}</b><span>EV mất</span></div></div>
+      ${hist ? `<div class="history" style="margin-top:10px">${hist}</div>` : ''}
+      <div class="note" style="margin-top:8px">${cashView
+        ? 'Cash: chấm preflop theo solver 6-max (open, 3bet, 4bet, 5bet) và turn/river khi pot còn 2 người, EV tính bằng bb. Gợi ý khai thác không bị trừ điểm.'
+        : `Chấm điểm các tình huống có solver: preflop (push/fold ≤15bb, mở và đối mặt open-raise 15–50bb, đối mặt 3bet all-in) và turn/river khi pot còn 2 người. Tình huống khác hiển thị gợi ý ước lượng. EV tính theo $ trên quỹ thưởng ${money(PRIZE_POOL)}.`}</div>
+    </div>`;
+}
+
+function logHTML(): string {
+  const h = S.hand;
+  if (!h) return '';
+  const lines: string[] = [];
+  let st = -1;
+  for (const a of h.log) {
+    if (a.street !== st) { st = a.street; lines.push(`<div class="st">${STREET_NAMES[st]}${st > 0 ? ' · ' + h.board.slice(0, st === 1 ? 3 : st + 2).map(c => RANKS[rankOf(c)] + SUIT_SYMBOLS[suitOf(c)]).join(' ') : ''}</div>`); }
+    const nm = S.names[a.seat];
+    const txt = a.type === 'fold' ? 'fold' : a.type === 'check' ? 'check' : a.type === 'call' ? `call ${bbFmt(a.amount)}` :
+      a.type === 'post-sb' ? `post SB ${bbFmt(a.amount)}` : a.type === 'post-bb' ? `post BB ${bbFmt(a.amount)}` : a.type === 'post-ante' ? `ante ${bbFmt(a.amount)}` :
+      `${a.type} tới ${bbFmt(a.to)}`;
+    lines.push(`<div>${nm}: ${txt}${a.allIn ? ' (all-in)' : ''}</div>`);
+  }
+  return `<div class="panel"><h3><span class="grow">Diễn biến ván</span></h3><div class="log">${lines.join('')}</div></div>`;
+}
+
+function drillConfigHTML(): string {
+  const c = S.drillCfg;
+  const kinds: [string, string][] = [['pf-open', 'Giải: mở push/fold (≤15bb)'], ['pf-call', 'Giải: gọi all-in (≤15bb)'], ['pre-open', 'Giải: mở 15–50bb'], ['pre-vsraise', 'Giải: đối mặt open-raise'],
+    ['cash-rfi', 'Cash: RFI theo vị trí'], ['cash-vsopen', 'Cash: đối mặt open'], ['cash-vs3bet', 'Cash: đối mặt 3bet'], ['cash-bvb', 'Cash: blind vs blind']];
+  const sel = (v: string | number, cur: string | number) => (String(v) === String(cur) ? 'selected' : '');
+  return `<div class="panel"><h3>Tuỳ chỉnh tình huống</h3>
+    <div class="cfg">
+      <div class="cfg-row"><span>Dạng spot</span><div class="cfg-kinds">${kinds.map(([k, l]) => `<label class="ck"><input type="checkbox" data-cfg-kind="${k}" ${c.kinds.includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}</div></div>
+      <div class="cfg-row"><span>Số người (giải)</span><select data-cfg="players"><option value="0" ${sel(0, c.players)}>Ngẫu nhiên</option>${[3, 4, 5, 6].map(n => `<option value="${n}" ${sel(n, c.players)}>${n}</option>`).join('')}</select></div>
+      <div class="cfg-row"><span>Vị trí của bạn</span><select data-cfg="position"><option value="" ${sel('', c.position)}>Ngẫu nhiên</option>${['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'].map(p => `<option ${sel(p, c.position)}>${p}</option>`).join('')}</select></div>
+      <div class="cfg-row"><span>Stack cash</span><select data-cfg="cashDepth">${[50, 100, 200].map(d => `<option value="${d}" ${c.cashDepth === d ? 'selected' : ''}>${d}bb</option>`).join('')}</select></div>
+      <div class="cfg-row"><span>Stack giải (bb)</span><div class="cfg-range"><input type="number" min="2" max="80" data-cfg="minBB" value="${c.minBB}"> – <input type="number" min="2" max="80" data-cfg="maxBB" value="${c.maxBB}"></div></div>
+    </div>
+    ${S.drillMsg ? `<div class="warn">${S.drillMsg}</div>` : ''}
+    <button class="btn" data-act="next-drill" style="margin-top:10px;width:100%">Tạo tình huống mới</button>
+    <div class="note" style="margin-top:10px">Giải: đáp án push/fold là Nash có ICM (chính xác theo mô hình), spot 15–50bb dùng preflop solver có ICM; payout 40/25/15/10/6/4%, BB ante. Cash: bàn 6 người, chip EV, range giải sẵn cho open/3bet/4bet/5bet (mô hình đơn giản hoá).</div>
+  </div>`;
+}
+
+// ---------------- settings, install, dock ----------------
+let installEvt: (Event & { prompt: () => Promise<void> }) | null = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e as typeof installEvt; if (S.settingsOpen) render(); });
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || (navigator as unknown as { standalone?: boolean }).standalone === true;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+async function doInstall() {
+  if (!installEvt) return;
+  try { await installEvt.prompt(); } catch { /* dismissed */ }
+  installEvt = null;
+  render();
+}
+
+function settingsHTML(): string {
+  const st = S.set;
+  const sel = (key: string, opts: [string | number, string][], cur: string | number) =>
+    `<select data-set="${key}">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const ck = (key: string, on: boolean, label: string) => `<label class="ck"><input type="checkbox" data-set="${key}" ${on ? 'checked' : ''}> ${label}</label>`;
+  let install = '';
+  if (isStandalone()) install = '<div class="note">Đang chạy như app đã cài.</div>';
+  else if (installEvt) install = '<button class="btn primary" data-act="install">Cài lên máy (chơi offline)</button>';
+  else if (isIOS()) install = '<div class="note">iPhone/iPad: mở bằng Safari, bấm nút Chia sẻ rồi chọn "Thêm vào MH chính" để cài như app.</div>';
+  else if (location.protocol.startsWith('http')) install = '<div class="note">Trình duyệt chưa đề nghị cài đặt. Trên Chrome/Edge, dùng menu ⋮ → "Cài đặt ứng dụng".</div>';
+  else install = '<div class="note">Đang mở từ file. Muốn cài như app và chơi offline, hãy mở bản PWA từ một địa chỉ https (xem README).</div>';
+  return `<div class="modal-bg" data-act="settings-close"><div class="modal sheet" data-stop="1">
+    <h2>Cài đặt</h2>
+    <div class="cfg">
+      <div class="cfg-row"><span>Trainer</span>${ck('trainer', st.trainer, 'Chấm từng quyết định')}</div>
+      <div class="cfg-row"><span>Tốc độ bot</span>${sel('speed', [['slow', 'Chậm'], ['normal', 'Thường'], ['fast', 'Nhanh']], st.speed)}</div>
+      <div class="cfg-row"><span>Sang ván mới</span>${sel('autoNext', [[0, 'Bấm tay'], [2, 'Tự động sau 2 giây'], [4, 'Tự động sau 4 giây']], st.autoNext)}</div>
+      <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
+      <div class="cfg-row"><span>Hiển thị</span><div class="cfg-kinds">${ck('fourColor', st.fourColor, 'Bộ bài 4 màu')}${ck('ffFold', st.ffFold, 'Tua nhanh khi bạn đã fold')}${ck('vibrate', st.vibrate, 'Rung khi tới lượt (điện thoại)')}${ck('posColor', st.posColor, 'Tô màu vị trí')}${ck('actionFx', st.actionFx, 'Hiệu ứng hành động')}</div></div>
+    </div>
+    <div style="display:grid;gap:8px;margin-top:6px">${install}</div>
+    <div class="note">Phím tắt trên máy tính: F fold · C check/call · R raise · ← → khi xem lại ván.</div>
+    <button class="btn" data-act="settings-close">Đóng</button>
+  </div></div>`;
+}
+
+/** Keep page content clear of the fixed action dock on small screens. */
+function syncDock() {
+  const dock = $('.main > .actions');
+  const h = dock && window.matchMedia('(max-width: 959px)').matches ? dock.getBoundingClientRect().height : 0;
+  document.documentElement.style.setProperty('--dock-h', `${Math.ceil(h)}px`);
+}
+window.addEventListener('resize', () => { if (S.waitingHero) render(); else syncDock(); });
+
+// ---------------- review & stats ----------------
+function handCardsText(cards: number[]): string {
+  return cards.map(c => `<span class="mini ${'cdhs'[suitOf(c)]}">${RANKS[rankOf(c)]}${SUIT_SYMBOLS[suitOf(c)]}</span>`).join('');
+}
+
+function gradeDot(g: string) { return `<span class="g ${g}"></span>`; }
+
+function reviewMainHTML(rec: HandRecord | null): string {
+  if (!rec) {
+    const list = S.histList;
+    if (!list.length) return `<div class="panel"><h3>Lịch sử ván</h3><div class="empty">Chưa có ván nào. Chơi ở tab Giải đấu, mỗi ván xong sẽ được lưu ở đây (trên trình duyệt này).</div></div>`;
+    const rows = list.map(r => {
+      const pos = positionNamesFor(r)[r.heroSeat];
+      const hole = [r.deck[holeIndex(r, r.heroSeat, 0)], r.deck[holeIndex(r, r.heroSeat, 1)]];
+      const net = r.heroNet / r.bb;
+      const dots = r.feedback.map(f => gradeDot(f.grade)).join('');
+      const loss = r.feedback.reduce((a, f) => a + f.evLoss, 0);
+      return `<button class="hrow" data-act="review-open" data-id="${r.id}">
+        <span class="hn">#${r.handNo}<small>${r.game === 'cash' ? 'Cash' : 'L' + r.level}</small></span><span class="hp">${pos}</span><span class="hc">${handCardsText(hole)}</span>
+        <span class="hnet ${net > 0 ? 'pos' : net < 0 ? 'neg' : ''}">${net > 0 ? '+' : ''}${net.toFixed(1)}bb</span>
+        <span class="hd">${dots}${loss > 0.05 ? `<small>-${fmtLoss(loss, r.game === 'cash' ? 'bb' : '$')}</small>` : ''}</span></button>`;
+    }).join('');
+    return `<div class="panel"><h3><span class="grow">Lịch sử ván (${list.length})</span><button class="chip-toggle" data-act="clear-data">Xoá dữ liệu</button></h3><div class="hlist">${rows}</div>
+      <div class="note" style="margin-top:8px">Lưu tối đa 120 ván gần nhất. Chấm: ${gradeDot('good')} chuẩn ${gradeDot('mixed')} chấp nhận ${gradeDot('small')} sai nhẹ ${gradeDot('big')} sai nặng ${gradeDot('info')} ước lượng.</div></div>`;
+  }
+  const N = rec.actions.length;
+  const step = Math.max(0, Math.min(N, S.reviewStep));
+  S.reviewStep = step;
+  const h = replayRecord(rec, step);
+  const next = step < N ? rec.actions[step] : null;
+  const pos = h.positionNames();
+  const actText = (a: HandRecord['actions'][number]) => {
+    const who = rec.names[a.seat];
+    const t = a.type === 'bet' || a.type === 'raise' ? `${a.type} tới ${bbFmt(a.to ?? 0, rec.bb)}` : a.type;
+    return `${who} (${pos[a.seat]}) ${t}`;
+  };
+  const view: TableView = { names: rec.names, slots: rec.slots, ghosts: rec.ghosts, heroSeat: rec.heroSeat, revealAll: S.reviewReveal, resultText: h.finished ? rec.resultText : '' };
+  const fbHere = rec.feedback.find(f => f.decisionIdx === step);
+  return `<div class="infobar"><span>Ván <b>#${rec.handNo}</b> · ${rec.game === 'cash' ? '<b>Cash</b> · 0.5/1bb' : `Level <b>${rec.level}</b> · <b>${fmtK(rec.sb)}/${fmtK(rec.bb)}</b> ante <b>${fmtK(rec.ante)}</b>`}</span>
+      <span>${new Date(rec.ts).toLocaleString('vi-VN')}</span></div>
+    ${tableHTML(h, view)}
+    <div class="actions">
+      <div class="review-now">${next ? `${fbHere ? '<b>Quyết định của bạn:</b> ' : 'Tiếp theo: '}${actText(next)}` : '<b>Kết thúc ván</b>'}</div>
+      <div class="row">
+        <button class="btn" data-act="review-first" ${step === 0 ? 'disabled' : ''}>⏮</button>
+        <button class="btn" data-act="review-prev" ${step === 0 ? 'disabled' : ''}>◀</button>
+        <button class="btn" data-act="review-next" ${step >= N ? 'disabled' : ''}>▶</button>
+        <button class="btn" data-act="review-last" ${step >= N ? 'disabled' : ''}>⏭</button>
+      </div>
+      <div class="row">
+        <button class="btn" data-act="review-back">← Danh sách</button>
+        <button class="btn ${S.reviewReveal ? 'call' : ''}" data-act="review-reveal">${S.reviewReveal ? 'Đang hiện bài đối thủ' : 'Hiện bài đối thủ'}</button>
+      </div>
+      <div class="note">Bước ${step}/${N}</div>
+    </div>`;
+}
+
+function storedFbHTML(f: StoredFeedback): string {
+  const adv = adviceFromStored(f.advice);
+  return `<div class="fb ${f.grade}">
+    <div class="t">${f.title}</div>
+    <div class="m">${STREET_NAMES[f.street]} · ${f.position} · ${f.handName} · bạn chọn <b>${f.chosen}</b> · ${f.category}</div>
+    ${adviceHTML(adv, adv.handClass)}
+  </div>`;
+}
+
+function reviewSideHTML(rec: HandRecord | null): string {
+  let out = '';
+  if (rec) {
+    const step = Math.max(0, Math.min(rec.actions.length, S.reviewStep));
+    const cur = rec.feedback.find(f => f.decisionIdx === step);
+    const list = rec.feedback.map(f => `<button class="it linkish" data-act="review-step" data-step="${f.decisionIdx}">${gradeDot(f.grade)}<span>${STREET_NAMES[f.street]} · ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, f.unit ?? '$') : 'tốt'}</span></button>`).join('');
+    out += `<div class="panel"><h3>Quyết định của bạn trong ván</h3>
+      ${cur ? storedFbHTML(cur) : `<div class="empty">${rec.feedback.length ? 'Bấm một quyết định bên dưới, hoặc đi tới bước có quyết định của bạn để xem chấm điểm.' : 'Ván này không có quyết định nào được trainer ghi lại.'}</div>`}
+      ${list ? `<div class="history" style="margin-top:10px">${list}</div>` : ''}</div>`;
+  }
+  out += statsHTML();
+  return out;
+}
+
+function statsHTML(): string {
+  const st = S.allStats;
+  const rows = CATEGORIES.filter(c => st[c]).map(c => {
+    const x = st[c];
+    const acc = x.n ? Math.round((x.good / x.n) * 100) : 0;
+    const u = isCashCategory(c) ? 'bb' : '$';
+    return `<tr><td>${c}</td><td class="num">${x.n}</td><td class="num"><span class="bar"><i style="width:${acc}%"></i></span>${acc}%</td><td class="num">${fmtLoss(x.evLoss, u)}</td><td class="num">${fmtLoss(x.n ? x.evLoss / x.n : 0, u)}</td></tr>`;
+  }).join('');
+  // biggest leaks across stored hands
+  const leaks: { rec: HandRecord; f: StoredFeedback }[] = [];
+  // compare $ and bb losses on one scale: $1 of a $1000 prize pool ≈ 1bb is a rough, display-only equivalence
+  for (const r of S.histList) for (const f of r.feedback) if (f.evLoss > 0.05) leaks.push({ rec: r, f });
+  leaks.sort((a, b) => b.f.evLoss - a.f.evLoss);
+  const leakRows = leaks.slice(0, 6).map(({ rec, f }) => `<button class="it linkish" data-act="review-jump" data-id="${rec.id}" data-step="${f.decisionIdx}">${gradeDot(f.grade)}<span>#${rec.handNo} ${f.position} ${f.handName}: ${f.chosen} · ${f.category}</span><span class="x">-${fmtLoss(f.evLoss, f.unit ?? '$')}</span></button>`).join('');
+  return `<div class="panel"><h3>Thống kê theo loại tình huống</h3>
+    ${rows ? `<div class="scroll"><table class="stt"><thead><tr><th>Loại</th><th class="num">Số lần</th><th class="num">Chuẩn</th><th class="num">EV mất</th><th class="num">TB/lần</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<div class="empty">Chưa có quyết định nào được chấm.</div>'}
+    ${leakRows ? `<h3 style="margin-top:14px">Lỗi tốn nhất (trong các ván đã lưu)</h3><div class="history">${leakRows}</div>` : ''}
+    <div class="note" style="margin-top:8px">Cộng dồn mọi phiên trên trình duyệt này, gồm cả Luyện spot. "Chuẩn" gồm cả quyết định chấp nhận được (chênh EV dưới $0,50).</div>
+  </div>`;
+}
+
+function positionNamesFor(r: HandRecord): string[] {
+  return new Hand({ stacks: r.stacks, button: r.button, sb: r.sb, bb: r.bb, ante: r.ante, deck: r.deck }).positionNames();
+}
+// ---------------- events ----------------
+app.addEventListener('click', e => {
+  const el = (e.target as HTMLElement).closest('[data-act],[data-size],[data-opt],[data-stop]') as HTMLElement | null;
+  if (!el || el.dataset.stop) return;
+  if (el.dataset.opt !== undefined && S.advice) {
+    const opts = [...S.advice.options].sort((x, y) => (x.key === 'fold' ? -1 : y.key === 'fold' ? 1 : 0));
+    const o = opts[Number(el.dataset.opt)];
+    if (o) heroAct(o.action);
+    return;
+  }
+  if (el.dataset.size) { S.raiseTo = Number(el.dataset.size); updateRaiseLabels(); const sl = $<HTMLInputElement>('#raise-slider'); if (sl) sl.value = String(S.raiseTo); return; }
+  const act = el.dataset.act!;
+  const h = S.hand;
+  switch (act) {
+    case 'fold': heroAct({ type: 'fold' }); break;
+    case 'check': heroAct({ type: 'check' }); break;
+    case 'call': heroAct({ type: 'call' }); break;
+    case 'raise': heroAct({ type: 'raise', to: S.raiseTo }); break;
+    case 'allin': if (h) heroAct({ type: 'raise', to: h.legal().maxTo }); break;
+    case 'hint': S.showHint = true; render(); break;
+    case 'next-hand': nextHand(); break;
+    case 'new-tour': newTournament(); break;
+    case 'mode-tour': if (S.modal && S.mode === 'tour') newTournament(); else enterTour(); break;
+    case 'mode-drill': enterDrill(); break;
+    case 'mode-review': enterReview(); break;
+    case 'mode-cash': enterCash(); break;
+    case 'cash-start': saveCashConfig(S.cashCfg); startCash(); break;
+    case 'cash-resume': S.cashSetup = false; if (!resumePlay('cash')) nextHand(); break;
+    case 'cash-new': leavePlay(); S.cashSetup = true; S.mode = 'cash'; render(); break;
+    case 'cash-sim': runCashSim(); break;
+    case 'modal-review': S.modal = null; enterReview(); break;
+    case 'review-open': S.reviewId = Number(el.dataset.id); S.reviewStep = 0; render(); break;
+    case 'review-jump': S.reviewId = Number(el.dataset.id); S.reviewStep = Number(el.dataset.step); render(); break;
+    case 'review-step': S.reviewStep = Number(el.dataset.step); render(); break;
+    case 'review-back': S.reviewId = null; render(); break;
+    case 'review-first': S.reviewStep = 0; render(); break;
+    case 'review-prev': S.reviewStep = Math.max(0, S.reviewStep - 1); render(); break;
+    case 'review-next': S.reviewStep++; render(); break;
+    case 'review-last': S.reviewStep = 9999; render(); break;
+    case 'review-reveal': S.reviewReveal = !S.reviewReveal; render(); break;
+    case 'clear-data': clearAll(); S.histList = []; S.allStats = {}; render(); break;
+    case 'next-drill': newDrill(); break;
+    case 'toggle-trainer': S.set.trainer = !S.set.trainer; saveSettings(S.set); render(); break;
+    case 'settings': S.settingsOpen = true; render(); break;
+    case 'settings-close': S.settingsOpen = false; render(); break;
+    case 'install': doInstall(); break;
+    case 'sizing-open': S.sizingOpen = true; render(); break;
+    case 'sizing-close': S.sizingOpen = false; render(); break;
+  }
+});
+
+app.addEventListener('change', e => {
+  const el = e.target as HTMLInputElement;
+  if (el.dataset.set) {
+    const k = el.dataset.set as keyof Settings;
+    const st = { ...S.set } as Record<string, unknown>;
+    if (el.type === 'checkbox') st[k] = el.checked;
+    else if (k === 'autoNext') st[k] = Number(el.value);
+    else st[k] = el.value;
+    S.set = st as unknown as Settings;
+    saveSettings(S.set);
+    render();
+    return;
+  }
+  if (el.dataset.cash) {
+    const k = el.dataset.cash;
+    const c = { ...S.cashCfg, profiles: S.cashCfg.profiles.slice() };
+    if (k === 'depth') c.depth = Number(el.value);
+    else c.profiles[Number(k.slice(1))] = el.value;
+    S.cashCfg = c;
+    saveCashConfig(c);
+    return;
+  }
+  const c = { ...S.drillCfg };
+  if (el.dataset.cfgKind) {
+    const k = el.dataset.cfgKind;
+    c.kinds = el.checked ? [...new Set([...c.kinds, k])] : c.kinds.filter(x => x !== k);
+  } else if (el.dataset.cfg) {
+    const key = el.dataset.cfg as keyof DrillConfig;
+    if (key === 'position') c.position = el.value;
+    else if (key === 'players') c.players = Number(el.value);
+    else if (key === 'cashDepth') c.cashDepth = Number(el.value);
+    else if (key === 'minBB' || key === 'maxBB') c[key] = Math.max(2, Math.min(80, Number(el.value) || 2));
+  } else return;
+  if (c.minBB > c.maxBB) [c.minBB, c.maxBB] = [c.maxBB, c.minBB];
+  S.drillCfg = c;
+  saveDrillConfig(c);
+});
+
+document.addEventListener('keydown', e => {
+  if (S.mode === 'review' && S.reviewId !== null) {
+    if (e.key === 'ArrowRight') { S.reviewStep++; render(); }
+    else if (e.key === 'ArrowLeft') { S.reviewStep = Math.max(0, S.reviewStep - 1); render(); }
+    return;
+  }
+  if (!S.waitingHero || !S.hand) return;
+  const L = S.hand.legal();
+  if (e.key === 'f' && L.canFold) heroAct({ type: 'fold' });
+  else if (e.key === 'c') heroAct({ type: L.canCheck ? 'check' : 'call' });
+  else if (e.key === 'r' && L.canRaise && S.mode === 'tour') heroAct({ type: 'raise', to: S.raiseTo });
+});
+
+if (import.meta.env.MODE === 'pwa' && 'serviceWorker' in navigator && location.protocol.startsWith('http') && window.top === window) {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* offline cache unavailable */ }); });
+}
+
+newTournament();

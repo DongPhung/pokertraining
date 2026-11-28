@@ -1,0 +1,41 @@
+import { CashTable, CASH_BB, hudLine, allInAdjustedNet } from '../engine/cash';
+import { advise, sampleAction, type AdvisorCtx } from '../bot/advisor';
+import { profilePostflop, type Profile } from '../bot/profiles';
+
+export interface SimResult {
+  hands: number;
+  seats: { profile: string; bb100: number; ev100: number; vpip: number; pfr: number; threeBet: number; af: number }[];
+}
+
+/**
+ * Bot-vs-bot cash simulation (fast path: preflop from the cash solver / profiles,
+ * postflop from the equity heuristic, no turn/river solve). Used to sanity-check the bots:
+ * six GTO bots should be ≈ 0 bb/100, and GTO should beat the exploitable profiles.
+ */
+export function simulateCash(profiles: Profile[], hands: number, depthBB = 100, rng: () => number = Math.random,
+  onProgress?: (done: number) => void): SimResult {
+  const names = profiles.map((p, i) => `${p}${i}`);
+  const t = new CashTable({ names, profiles, depthBB, rng });
+  const evNet = profiles.map(() => 0);
+  for (let n = 0; n < hands; n++) {
+    const h = t.startHand();
+    // every seat is a bot here; "hero" seat index is irrelevant (-1)
+    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 } };
+    while (!h.finished) {
+      const seat = h.toAct;
+      let adv = advise(h, seat, ctx);
+      if (h.street > 0) adv = profilePostflop(adv, profiles[seat]);
+      h.act(sampleAction(adv, rng).action);
+    }
+    for (let i = 0; i < profiles.length; i++) evNet[i] += allInAdjustedNet(h, i, rng, 300);
+    t.finishHand();
+    if (onProgress && n % 50 === 0) onProgress(n);
+  }
+  return {
+    hands,
+    seats: profiles.map((p, i) => {
+      const l = hudLine(t.seats[i].hud);
+      return { profile: p, bb100: (t.netBB(i) / hands) * 100, ev100: (evNet[i] / CASH_BB / hands) * 100, vpip: l.vpip, pfr: l.pfr, threeBet: l.threeBet, af: l.af };
+    }),
+  };
+}

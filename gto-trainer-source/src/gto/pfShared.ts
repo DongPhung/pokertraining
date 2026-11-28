@@ -1,0 +1,26 @@
+import type { PostflopSolver, PathStep, PFAct } from './postflopSolver';
+
+/** Plain, transferable description of a postflop decision node. */
+export interface PFNode {
+  player: 0 | 1;
+  acts: PFAct[];
+  combos: Int32Array; // combo indices (1326 space) of the acting player
+  strategy: Float64Array[]; // [action][i] average strategy
+  reach: Float64Array; // acting player's reach weights at the node
+  pot: number;
+  toCall: number;
+  evs: Record<number, number[]>; // combo → $ value of each action (requested combos only)
+}
+
+export function serializeNode(s: PostflopSolver, path: PathStep[], evCombos: number[]): PFNode | null {
+  const q = s.query(path);
+  if (!q) return null;
+  const evs: Record<number, number[]> = {};
+  for (const c of evCombos) { const v = q.evFor(c); if (v) evs[c] = v; }
+  return { player: q.player, acts: q.acts, combos: q.combos, strategy: q.strategy, reach: q.reach, pot: q.pot, toCall: q.toCall, evs };
+}
+
+export function nodeStrategyFor(n: PFNode, combo: number): number[] | null {
+  for (let i = 0; i < n.combos.length; i++) if (n.combos[i] === combo) return n.strategy.map(s => s[i]);
+  return null;
+}
