@@ -6,10 +6,13 @@ Game poker HTML5 NLH 6-max, PvE với bot GTO + trainer, dùng luyện cá nhân
 - Plan tournament: https://claude.ai/artifact/AarBDhe3QiFpLWHTqnNfXN
 - Plan cash: https://claude.ai/artifact/QZBU9HPofaA1UFGJS2RJYc
 - Plan cải thiện UI bàn chơi (U1–U5, đã xong 28/11/2026): https://claude.ai/artifact/VohkGqKfEoPcLjFf2bCinP
+- Plan chế độ PvP chơi với bạn bè (P1–P5, chưa làm): https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm — tóm tắt trong `claude/ke-hoach-pvp-ban-be.md`
 
-Cập nhật 28/11/2026: cả 6 giai đoạn của tournament xong, cash C1–C5 xong, plan UI U1–U5 xong, session S3 (cây cược turn/river nhiều size) và S4 (solver flop) xong. 55 unit test pass. Việc còn lại là các giới hạn ở cuối file và các session trong `KE-HOACH.md`.
+Cập nhật 28/11/2026: cả 6 giai đoạn của tournament xong, cash C1–C5 xong, plan UI U1–U5 xong, session S3 (cây cược turn/river nhiều size) và S4 (solver flop) xong. 55 unit test pass. Việc còn lại là các giới hạn ở cuối file, các session trong `KE-HOACH.md` và kế hoạch PvP.
 
-Repo: https://github.com/DongPhung/pokertraining (chuyển từ youngmsg5 sang ngày 28/11/2026; Claude đẩy thẳng được lên repo này).
+Repo: https://github.com/dongphung/pokertraining (đổi từ youngmsg5/pokertraining ngày 28/11/2026; Claude push/pull được). Mã nguồn `gto-trainer-source/`, bản 1 file `gto-trainer.html`, bản PWA `gto-trainer-pwa/`.
+
+Ghi chú (28/11/2026): code S3 đã có trên repo mới (user tải lên tay, commit "update"). Ở gốc repo còn file `s3.bundle`, có thể xoá. Code S4 đã được Claude đẩy thẳng lên `main` (commit 5eebb07 và hai commit tài liệu sau đó).
 
 ## File trong repo
 - `gto-trainer-source/` — mã nguồn. Chạy `npm install` rồi `npm test` / `npm run build` / `npm run build:pwa`.
@@ -71,3 +74,4 @@ Repo: https://github.com/DongPhung/pokertraining (chuyển từ youngmsg5 sang n
 - Bot trong tab Luyện cầm bài ngẫu nhiên nên không lật bài sau khi trả lời.
 - Dữ liệu chỉ nằm trong trình duyệt của từng máy (bản PWA và bản 1 file tách riêng), chưa có xuất/nhập.
 - Màn 360px rất chật: khi SB, BB và bạn cùng có cược, chip của SB và của bạn có thể chạm nhau.
+- Engine chỉ có tên vị trí đến 6 người (`positionNames`); chế độ PvP 8 người cần mở rộng (P1 trong kế hoạch PvP).

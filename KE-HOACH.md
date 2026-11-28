@@ -4,14 +4,16 @@ Lập ngày 28/11/2026, sau khi xong tournament (6 giai đoạn), cash C1–C5 v
 
 Thứ tự sắp theo nguyên tắc: **việc nhỏ mà giúp luyện ngay thì làm trước, việc nặng về solver để sau**, và việc nào phụ thuộc việc khác thì xếp sau việc đó. Mỗi session là một khối công việc làm xong được trong một buổi, kết thúc bằng test pass và bản build mới.
 
+Chế độ PvP chơi với bạn bè có kế hoạch riêng (P1–P5): xem `claude/ke-hoach-pvp-ban-be.md`.
+
 ## Cách bắt đầu mỗi session
 
-Nguồn chính là repo GitHub https://github.com/DongPhung/pokertraining (chuyển từ youngmsg5 ngày 28/11/2026; không cần máy tính của user bật). Bố cục repo: `gto-trainer-source/` (mã nguồn), `gto-trainer-pwa/` (bản PWA đã build), `gto-trainer.html` (bản 1 file), `TRANG-THAI.md`, `KE-HOACH.md`.
+Nguồn chính là repo GitHub https://github.com/dongphung/pokertraining (đổi từ youngmsg5/pokertraining ngày 28/11/2026; không cần máy tính của user bật). Bố cục repo: `gto-trainer-source/` (mã nguồn), `gto-trainer-pwa/` (bản PWA đã build), `gto-trainer.html` (bản 1 file), `TRANG-THAI.md`, `KE-HOACH.md`.
 
 1. Mở chat trong Project "Poker", nói số session muốn làm (ví dụ "làm S2").
 2. Claude clone repo, vào `gto-trainer-source/`, chạy `npm install` và `npm test` để chắc đang có đúng 55 test pass (hoặc số test của lần gần nhất) trước khi sửa. Test chạy ~2 phút.
 3. Cuối session: `npm test`, `npm run typecheck`, `npm run build`, `npm run build:pwa`. Cập nhật mã nguồn, chép `dist/index.html` thành `gto-trainer.html` và nội dung `dist-pwa/` vào `gto-trainer-pwa/`, cập nhật `TRANG-THAI.md` và tài liệu trạng thái trong Project, đánh dấu session đã xong ở file này.
-4. Đưa thay đổi lên repo: nếu Claude đẩy được thì đẩy thẳng lên `main` (hoặc một nhánh nếu user muốn xem trước); nếu bị từ chối (403) thì gửi file cho user tải lên tay. Ở S3 việc đẩy bị từ chối vì repo cũ chưa nằm trong quyền GitHub của session; từ S4 (repo DongPhung/pokertraining) Claude đẩy thẳng lên `main` được. Proxy của session không cho xoá nhánh trên GitHub (403), nên Claude không tạo nhánh tạm.
+4. Đưa thay đổi lên repo: Claude push được vào `dongphung/pokertraining` (user xác nhận 28/11/2026; S4 đã đẩy thẳng lên `main`). Đẩy thẳng lên `main`, hoặc một nhánh nếu user muốn xem trước (proxy của session không cho xoá nhánh trên GitHub, nên nhánh tạm phải xoá tay). Nếu vẫn bị từ chối (403) thì gửi file cho user tải lên tay.
 5. Nếu game đã lên Netlify hoặc GitHub Pages: cập nhật bản PWA ở đó.
 
 ---
