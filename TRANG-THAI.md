@@ -50,6 +50,7 @@ Repo: https://github.com/DongPhung/pokertraining (chuyển từ youngmsg5 sang n
   - Trước S3, đường nhanh không dùng solver, 5.000 ván: GTO thắng Nit +24, Station +26, Maniac +115.
   - Sau S3, có solver turn/river cây đầy đủ (`tests/simSolver.test.ts`, 2 × 2.500 ván, 2.266 lần giải): GTO hơn Nit +22, Station +190, Maniac +354. Kết quả thật: +6, +167, +309. Khoảng cách với Nit nằm trong mức nhiễu của 5.000 ván.
   - Cùng hai seed chạy đường nhanh (không solver): Nit −3, Station +72, Maniac +252. Solver turn/river làm GTO đánh tốt hơn rõ rệt.
+  - Sau S4, solver flop (Tự động: dữ liệu giải trước hoặc giải lúc chơi) + turn/river cây đầy đủ, 2 × 1.500 ván (seed 1, 2), ~2.090 lần giải, ~47 phút mỗi seed: GTO hơn Nit +82, Station +117, Maniac +314. Kết quả thật: +129, +156, +374. Cùng hai seed chạy đường nhanh: Nit −27, Station +56, Maniac +243. 3.000 ván còn nhiễu lớn (hai seed lệch nhau tới ~200 bb/100 với Station), nên đây chỉ là kiểm tra không có gì bất thường: bot GTO vẫn thắng cả ba kiểu bot.
 
 ## Mã nguồn (TypeScript + Vite)
 - src/engine: cards, evaluator, game (Hand), tournament, cash

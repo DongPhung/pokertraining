@@ -87,7 +87,7 @@ Cần chốt hướng ở đầu session:
 - Sửa kèm: giảm range cho lời giải flop theo lớp tay, giữ tổng trọng số và rải đều chất. Cách cắt cũ (giữ combo trọng số cao nhất, hoà thì theo chỉ số) nghiêng về lá nhỏ và chất nhép khi range có nhiều trọng số bằng nhau. Lời giải turn/river vẫn dùng cách cũ, vì sau flop trọng số đã khác nhau.
 - Bot dùng chiến lược flop đã giải trong pot 2 người; trainer chấm flop theo EV; ⚙ "Solver flop": Tự động / Chỉ dữ liệu giải trước / Luôn giải lúc chơi / Tắt.
 - Test: 55 pass (11 test mới trong `tests/flop.test.ts`: nhóm tay, ghép flop mẫu, equity showdown so với đếm tay, hội tụ, giảm range, giải mã dữ liệu, tích hợp bot/trainer ở cash và giải đấu).
-- Bot đấu bot: xem `TRANG-THAI.md`.
+- Bot đấu bot có solver flop/turn/river, 2 × 1.500 ván: GTO hơn Nit +82, Station +117, Maniac +314 bb/100 (all-in EV); đường nhanh cùng seed: −27, +56, +243. Mẫu nhỏ, nhiễu lớn (chi tiết trong `TRANG-THAI.md`).
 - Còn mở: lời giải flop không có cược river nên tay mạnh hay overbet ở flop; dữ liệu A chỉ có 100bb và theo nhóm tay; chưa đo trên điện thoại thật.
 
 
