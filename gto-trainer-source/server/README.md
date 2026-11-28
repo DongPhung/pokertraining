@@ -49,6 +49,13 @@ npx wrangler login      # một lần, bằng tài khoản Cloudflare của bạ
 npm run deploy          # ra địa chỉ https://poker-pvp.<tên-tài-khoản>.workers.dev
 ```
 
+Hoặc không cần dòng lệnh — nối GitHub ngay trên trang Cloudflare (Workers Builds, đang dùng từ 28/11/2026):
+
+1. Workers & Pages → Create application → Import a repository → chọn `dongphung/pokertraining`.
+2. Project name `poker-pvp` (phải trùng `name` trong `wrangler.toml`), Root directory `gto-trainer-source/server/cf`, Build command để trống, Deploy command `npx wrangler deploy`.
+3. Sau khi tạo: Settings → Build → Branch control → Production branch = `pvp`.
+4. Mỗi lần push lên `pvp`, Cloudflare tự build và deploy. Kiểm tra: `https://poker-pvp.<tên-tài-khoản>.workers.dev/health` trả về `ok`.
+
 Durable Object lưu trạng thái phòng vào storage riêng của nó sau mỗi sự kiện (vì object có thể ngủ giữa hai tin nhắn) và xoá sạch bằng `deleteAll()` khi phòng đóng.
 
 ## Kiểm tra bằng bot
