@@ -360,6 +360,8 @@ export function positionNames(n: number, button: number): string[] {
     4: ['BTN', 'SB', 'BB', 'CO'],
     5: ['BTN', 'SB', 'BB', 'HJ', 'CO'],
     6: ['BTN', 'SB', 'BB', 'UTG', 'HJ', 'CO'],
+    7: ['BTN', 'SB', 'BB', 'UTG', 'LJ', 'HJ', 'CO'],
+    8: ['BTN', 'SB', 'BB', 'UTG', 'UTG+1', 'LJ', 'HJ', 'CO'],
   };
   const names = byOffset[n] ?? [];
   const out: string[] = new Array(n);

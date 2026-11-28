@@ -46,6 +46,19 @@ Cập nhật 28/11/2026: cả 6 giai đoạn của tournament xong, cash C1–C5
 - src/sim: cashSim (bot đấu bot; `simulateCashSolver` dùng solver turn/river như bàn thật)
 - src/ui: main.ts, style.css
 - pwa-public: manifest + icon; scripts/makeSW.mjs sinh service worker sau build; scripts/makeIcons.py vẽ icon
+- src/pvp: table.ts (luật bàn PvP, xem mục dưới)
+
+## Chế độ PvP chơi với bạn bè (nhánh `pvp`, đang làm)
+
+Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
+
+- **P1 xong 28/11/2026:**
+  - Engine: tên vị trí cho 7 người (UTG, LJ, HJ, CO, BTN, SB, BB) và 8 người (thêm UTG+1); `secureShuffledDeck` / `cryptoRandomInt` trong `cards.ts` xáo bằng `crypto.getRandomValues`, không lệch.
+  - `src/pvp/table.ts` — class `PvpTable`, thuần TypeScript, không mạng, thời gian truyền vào: tối đa 8 ghế (`roomFull` cho người thứ 9), blind 50/100, vào bàn 200BB, top-up 200BB khi hết chip (có tự top-up), chủ phòng (bắt đầu, tạm dừng, kick; chủ phòng rời thì chuyển cho người ngồi lâu nhất), nút dealer bỏ qua ghế trống, đồng hồ 30 giây (hết giờ fold hoặc check, 2 lần liên tiếp thì ngồi ngoài), rớt mạng giữ ghế 120 giây (không được chia bài khi đang rớt), rời giữa ván thì tự fold khi tới lượt, mất stack.
+  - Showdown: lật bài người thắng; nếu cược đã đóng vì all-in thì lật tất cả. Người thua tự úp (chưa có nút Show tự nguyện).
+  - Chỉ hai đường ra cho client: `viewFor(id)` (chỉ bài của mình, bài người khác chỉ khi được lật) và `takeSummaries(id)` (dữ liệu lịch sử phòng, chỉ chứa lá đã biết).
+  - Test: `tests/engine8.test.ts` (7 side pot với 8 người all-in, bảo toàn chip, xáo bài đều), `tests/pvpTable.test.ts` (16 test luật + mô phỏng 10.000 ván có người vào/ra/rớt mạng/hết giờ: bảo toàn chip mỗi bước, không lộ bài). Tổng 68 test pass.
+- Tiếp theo: P2 — server phòng (lõi phòng + adapter Node `ws`, rồi adapter Cloudflare Durable Object).
 
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.

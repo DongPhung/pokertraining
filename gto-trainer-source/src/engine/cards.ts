@@ -36,6 +36,30 @@ export function makeRng(seed = (Math.random() * 2 ** 32) >>> 0): () => number {
   };
 }
 
+/**
+ * Uniform integer in [0, n) from the platform CSPRNG (browser, Node ≥ 19, Cloudflare Workers).
+ * Rejection sampling avoids modulo bias.
+ */
+export function cryptoRandomInt(n: number): number {
+  if (!(n >= 1 && n <= 0x100000000)) throw new Error('bad range');
+  const limit = Math.floor(0x100000000 / n) * n;
+  const buf = new Uint32Array(1);
+  for (;;) {
+    globalThis.crypto.getRandomValues(buf);
+    if (buf[0] < limit) return buf[0] % n;
+  }
+}
+
+/** Fisher–Yates shuffle driven by an unbiased integer source (crypto by default). Used for PvP. */
+export function secureShuffledDeck(randInt: (n: number) => number = cryptoRandomInt): Card[] {
+  const d = Array.from({ length: 52 }, (_, i) => i);
+  for (let i = 51; i > 0; i--) {
+    const j = randInt(i + 1);
+    [d[i], d[j]] = [d[j], d[i]];
+  }
+  return d;
+}
+
 export function shuffledDeck(rng: () => number): Card[] {
   const d = Array.from({ length: 52 }, (_, i) => i);
   for (let i = 51; i > 0; i--) {
