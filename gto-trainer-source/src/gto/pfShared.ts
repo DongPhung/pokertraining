@@ -30,8 +30,13 @@ export function nodeStrategyFor(n: PFNode, combo: number): number[] | null {
  * (exploitability as a share of the pot; turn solves: at the turn decisions only).
  */
 export function solveAndMeasure(s: PostflopSolver, timeMs: number, maxIters: number): number {
+  const flop = s.spot.board.length === 3;
   const turn = s.spot.board.length === 4;
-  const reserve = turn ? (s.tree.name === 'full' ? 0.15 : 0.06) : 0.03;
+  const reserve = flop ? 0.1 : turn ? (s.tree.name === 'full' ? 0.15 : 0.06) : 0.03;
   s.solve({ maxIters, timeMs: Math.max(50, timeMs * (1 - reserve)) });
+  // flop: best response at the flop decisions only, estimated on 12 of the 49 turn cards
+  if (flop) return s.exploitabilityPot({ flopOnly: true, turnCards: FLOP_CONV_CARDS });
   return s.exploitabilityPot({ turnOnly: turn });
 }
+/** turn cards used to estimate the convergence of a flop solve */
+export const FLOP_CONV_CARDS = 12;

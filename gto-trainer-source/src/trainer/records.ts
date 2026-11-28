@@ -64,6 +64,7 @@ export const CATEGORIES = [
   'Đối mặt open-raise',
   'Gọi open-shove',
   'Đối mặt 3bet all-in',
+  'Flop (HU)',
   'Turn (HU)',
   'River (HU)',
   'Cash: RFI',
@@ -71,6 +72,7 @@ export const CATEGORIES = [
   'Cash: đối mặt 3bet',
   'Cash: đối mặt 4bet',
   'Cash: đối mặt 5bet',
+  'Cash: flop (HU)',
   'Cash: turn (HU)',
   'Cash: river (HU)',
 ];
@@ -90,8 +92,8 @@ export function categoryOfFeedback(f: Feedback): string {
     case 'vsRaise': return CATEGORIES[3];
     case 'vsReshove': return CATEGORIES[5];
     case 'postflop':
-      if (a.game === 'cash') return f.street === 2 ? 'Cash: turn (HU)' : 'Cash: river (HU)';
-      return f.street === 2 ? CATEGORIES[6] : CATEGORIES[7];
+      if (a.game === 'cash') return f.street === 1 ? 'Cash: flop (HU)' : f.street === 2 ? 'Cash: turn (HU)' : 'Cash: river (HU)';
+      return f.street === 1 ? 'Flop (HU)' : f.street === 2 ? 'Turn (HU)' : 'River (HU)';
     default: return 'Khác';
   }
 }
@@ -224,7 +226,8 @@ export interface Settings {
   posColor: boolean; // coloured position tokens
   actionFx: boolean; // action label pop + chips sliding into the pot
   tree: 'auto' | 'compact' | 'full'; // turn/river bet tree (auto: by device speed)
+  flop: 'auto' | 'book' | 'solve' | 'off'; // heads-up flop: pre-solved data / solve at the table / equity policy
 }
-export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto' };
+export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto', flop: 'auto' };
 export function loadSettings(): Settings { return { ...DEFAULT_SETTINGS, ...load<Partial<Settings>>(KEY_SET, {}) }; }
 export function saveSettings(s: Settings) { save(KEY_SET, s); }
