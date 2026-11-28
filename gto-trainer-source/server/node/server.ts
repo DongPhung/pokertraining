@@ -22,6 +22,7 @@ import { Room, type RoomIO } from '../../src/pvp/room';
 import { newRoomCode, normalizeRoomCode, CLOSE, type ServerMsg } from '../../src/pvp/protocol';
 import { cryptoRandomInt } from '../../src/engine/cards';
 import type { PvpTiming } from '../../src/pvp/table';
+import { warmBots } from '../../src/pvp/bots';
 
 export const MAX_ROOMS = 200;
 const HEARTBEAT_MS = 25_000;
@@ -49,6 +50,7 @@ const MIME: Record<string, string> = {
 
 export async function startPvpServer(opts: ServerOptions = {}) {
   const log = opts.log ?? (() => {});
+  warmBots();
   const here = path.dirname(fileURLToPath(import.meta.url));
   const staticDir = opts.staticDir === undefined ? path.resolve(here, '../../dist') : opts.staticDir;
   const rooms = new Map<string, Entry>();
@@ -216,7 +218,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const fast = process.env.PVP_FAST === '1';
   startPvpServer({
     port: Number(process.env.PORT ?? 8787),
-    timing: fast ? { nextHandMs: 30, showdownMs: 30 } : undefined,
+    timing: fast ? { nextHandMs: 30, showdownMs: 30, botMinMs: 20, botMaxMs: 40 } : undefined,
     rateLimitPerSec: fast ? 1000 : undefined,
     log: m => console.log(new Date().toISOString(), m),
   }).catch(err => { console.error(err); process.exit(1); });

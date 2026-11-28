@@ -82,3 +82,5 @@ npm run bots -- http://localhost:8787 500        # 8 bot chơi 500 ván
 Bot kiểm tra: không ai thấy bài người khác (trừ bài đã lật), tổng chip khớp giữa các ván, người thứ 9 bị từ chối (`roomFull`), người rớt mạng giữa ván nối lại đúng ghế, mỗi người nhận đủ lịch sử ván.
 
 Kết quả ngày 28/11/2026: Node 501 ván / 40 giây, Cloudflare (`wrangler dev`) 501 ván / 93 giây, không lỗi.
+
+(Các "bot" ở đây là client giả lập chạy ngoài server để thử tải. Bot mà chủ phòng thêm vào bàn là chuyện khác: chạy ngay trong phòng trên server (`src/pvp/bots.ts`), lệnh `{"t":"host","cmd":"addBot","seat"?:n}`. Ở chế độ nhanh (`PVP_FAST=1` / `FAST=1`) bot nghĩ 20–40 ms thay vì 0,7–1,8 giây.)

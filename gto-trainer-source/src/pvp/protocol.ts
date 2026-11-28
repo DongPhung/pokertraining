@@ -14,7 +14,7 @@ export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ROOM_CODE_LENGTH = 6;
 
 export type ActType = 'fold' | 'check' | 'call' | 'bet' | 'raise';
-export type HostCmd = 'start' | 'pause' | 'resume' | 'kick' | 'next';
+export type HostCmd = 'start' | 'pause' | 'resume' | 'kick' | 'next' | 'addBot';
 
 export type ClientMsg =
   | { t: 'hello'; name: string; token?: string; seat?: number }
@@ -31,10 +31,11 @@ export type ClientMsg =
 
 export type ErrorCode =
   | 'badMessage' | 'notJoined' | 'alreadyJoined' | 'badName' | 'seatTaken'
-  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'cannotMove' | 'slowDown';
+  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'cannotMove' | 'slowDown' | 'cannotAddBot';
 
 export type ServerMsg =
-  | { t: 'welcome'; code: string; token: string; seat: number; resumed: boolean }
+  /** seat null: queued until a bot gives up its seat after the current hand */
+  | { t: 'welcome'; code: string; token: string; seat: number | null; resumed: boolean }
   | { t: 'state'; now: number; v: TableView }
   | { t: 'hands'; list: HandSummary[] }
   | { t: 'emoji'; seat: number; e: number }
@@ -60,7 +61,7 @@ export const CLOSE = {
 } as const;
 
 const ACT_TYPES: readonly string[] = ['fold', 'check', 'call', 'bet', 'raise'];
-const HOST_CMDS: readonly string[] = ['start', 'pause', 'resume', 'kick', 'next'];
+const HOST_CMDS: readonly string[] = ['start', 'pause', 'resume', 'kick', 'next', 'addBot'];
 const isInt = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x);
 const isSeat = (x: unknown): x is number => isInt(x) && x >= 0 && x < 8;
 
@@ -96,6 +97,7 @@ export function parseClientMsg(raw: unknown): ClientMsg | null {
     case 'host':
       if (typeof m.cmd !== 'string' || !HOST_CMDS.includes(m.cmd)) return null;
       if (m.cmd === 'kick' && !isSeat(m.seat)) return null;
+      if (m.seat !== undefined && !isSeat(m.seat)) return null;
       return { t: 'host', cmd: m.cmd as HostCmd, seat: m.seat as number | undefined };
     case 'ping':
       return typeof m.c === 'number' && Number.isFinite(m.c) ? { t: 'ping', c: m.c } : null;
