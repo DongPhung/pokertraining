@@ -78,6 +78,7 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - `tests/gto.test.ts`: test ICM 6-max được nâng giới hạn tổng lên 15 giây (điều kiện "giải dưới 5 giây" giữ nguyên) vì nó giải hai lần và hay quá 5 giây khi chạy song song với test server. Tổng 89 test pass.
   - `gto-trainer.html` và `gto-trainer-pwa/` đã build lại có tab Bạn bè (cả hai dùng server Cloudflare).
   - Worker Cloudflare phục vụ luôn `gto-trainer-pwa/` (`[assets]` trong `wrangler.toml`): **https://poker-pvp.dolphung0708.workers.dev** là app + server, link mời `…/?room=MÃ`. Đã thử cả hệ thống bằng `wrangler dev` + Chrome headless (3 người, nhiều ván, service worker hoạt động).
+- Sửa sau P3 (28/11/2026, user báo "hết ván không có nút ván mới"): ván mới vẫn tự chia sau 3–5 giây, nay có đếm ngược "Ván tiếp theo tự chia sau N giây" (`nextHandAt` trong view) và nút **Chia ván mới ngay** cho chủ phòng (lệnh `host: next`, `PvpTable.dealNow`). Khi bàn chờ (ít hơn 2 người sẵn sàng) màn hình ghi rõ ai đang hết chip / mất kết nối / ngồi ngoài. Server gọi `table.tick` ở mỗi tin nhận được (client ping 10 giây/lần), nên bàn không chỉ dựa vào alarm của Cloudflare. 91 test pass.
 - Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
 ## Giới hạn đã biết

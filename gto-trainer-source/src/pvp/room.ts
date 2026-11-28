@@ -104,6 +104,7 @@ export class Room {
     if (this.closed) { this.io.send(connId, { t: 'closed' }); this.io.close(connId, CLOSE.closed, 'closed'); return; }
     this.conns.set(connId, { playerId: null, sentVersion: -1, recent: [] });
     this.emptySince = null;
+    this.table.tick(now);
   }
 
   closeConn(connId: string, now: number): void {
@@ -120,12 +121,15 @@ export class Room {
     this.now = now;
     const c = this.conns.get(connId);
     if (!c) return;
+    // any message (pings arrive every 10 s) also moves overdue deadlines along,
+    // so the table never depends on the platform timer alone
+    this.table.tick(now);
     c.recent = c.recent.filter(t => now - t < 1000);
     c.recent.push(now);
     if (c.recent.length > this.rateLimit) { this.drop(connId, CLOSE.tooFast, 'too many messages'); return; }
     const m = parseClientMsg(raw);
     if (!m) { this.err(connId, 'badMessage'); return; }
-    if (m.t === 'ping') { this.io.send(connId, { t: 'pong', c: m.c, s: now }); return; }
+    if (m.t === 'ping') { this.io.send(connId, { t: 'pong', c: m.c, s: now }); this.flush(); return; }
     if (m.t === 'hello') this.hello(connId, c, m, now);
     else if (!c.playerId || !this.table.player(c.playerId)) this.err(connId, 'notJoined');
     else this.handle(connId, c.playerId, m, now);
@@ -203,6 +207,7 @@ export class Room {
         if (m.cmd === 'start') { if (!t.start(pid, now)) this.err(connId, 'cannotStart'); }
         else if (m.cmd === 'pause') t.setPaused(pid, true, now);
         else if (m.cmd === 'resume') t.setPaused(pid, false, now);
+        else if (m.cmd === 'next') t.dealNow(pid, now);
         else if (m.cmd === 'kick') {
           const target = t.seats[m.seat!];
           if (target && t.kick(pid, m.seat!, now)) {

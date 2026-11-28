@@ -106,6 +106,10 @@ function tick() {
     const s = el.querySelector('b');
     if (s) s.textContent = String(Math.ceil(left / 1000));
   });
+  document.querySelectorAll<HTMLElement>('[data-nexthand]').forEach(el => {
+    const b = el.querySelector('b');
+    if (b) b.textContent = String(Math.max(0, Math.ceil((Number(el.dataset.nexthand) - now) / 1000)));
+  });
   // drop expired emoji bubbles
   if (P.client.emojis.some(x => Date.now() - x.at > 3500)) {
     P.client.emojis = P.client.emojis.filter(x => Date.now() - x.at <= 3500);
@@ -315,6 +319,21 @@ function emojiBar(): string {
   return `<div class="emoji-bar">${EMOJIS.map((e, i) => `<button data-act="pvp-emoji" data-e="${i}">${e}</button>`).join('')}</div>`;
 }
 
+/** Why no hand is being dealt: list who is not ready. */
+function waitingReasons(v: TableView, isHost: boolean): string {
+  const seats = v.seats.filter((s): s is PublicSeat => !!s && !s.leaving);
+  const ready = seats.filter(s => s.stack > 0 && s.connected && !s.sittingOut);
+  const why = seats.filter(s => !ready.includes(s)).map(s => {
+    const who = s.isYou ? 'Bạn' : escapeHTML(s.name);
+    const r = s.needsTopup ? 'hết chip, chờ top-up' : !s.connected ? 'mất kết nối' : 'đang ngồi ngoài';
+    return `<li>${who}: ${r}</li>`;
+  }).join('');
+  if (ready.length >= 2) {
+    return isHost ? '<button class="btn primary" data-act="pvp-next">Chia ván mới</button>' : '<div class="waiting">Sắp chia ván mới…</div>';
+  }
+  return `<div class="waiting">Cần ít nhất 2 người sẵn sàng để chia ván (đang có ${ready.length}).${why ? `<ul class="why">${why}</ul>` : ' Mời thêm bạn vào phòng.'}</div>`;
+}
+
 function smallRow(v: TableView): string {
   const me = v.you !== null ? v.seats[v.you] : null;
   return `<div class="row pvp-small">
@@ -361,8 +380,9 @@ function actionsHTML(v: TableView | null): string {
   }
 
   let main = '';
-  if (me?.needsTopup) {
-    main = `<button class="btn primary" data-act="pvp-topup">Top-up ${PVP_STACK / PVP_BB}BB</button>`;
+  const topup = me?.needsTopup ? `<button class="btn primary" data-act="pvp-topup">Top-up ${PVP_STACK / PVP_BB}BB<small>bạn đã hết chip</small></button>` : '';
+  if (topup && v.phase !== 'between') {
+    main = topup;
   } else if (!v.started) {
     main = isHost
       ? `<button class="btn primary" data-act="pvp-start" ${players < 2 ? 'disabled' : ''}>Bắt đầu${players < 2 ? '<small>cần ít nhất 2 người</small>' : `<small>${players} người đã ngồi</small>`}</button>`
@@ -370,9 +390,11 @@ function actionsHTML(v: TableView | null): string {
   } else if (v.paused && v.phase !== 'hand') {
     main = isHost ? '<button class="btn primary" data-act="pvp-resume">Tiếp tục chơi</button>' : '<div class="waiting">Chủ phòng đang tạm dừng bàn</div>';
   } else if (v.phase === 'waiting') {
-    main = '<div class="waiting">Chờ thêm người để chia ván…</div>';
+    main = waitingReasons(v, isHost);
   } else if (v.phase === 'between') {
-    main = '<div class="waiting">Ván tiếp theo sắp bắt đầu…</div>';
+    const left = v.nextHandAt ? Math.max(0, Math.ceil((v.nextHandAt - c.serverNow()) / 1000)) : 0;
+    main = `${topup}<div class="waiting" data-nexthand="${v.nextHandAt ?? 0}">Ván tiếp theo tự chia sau <b>${left}</b> giây</div>
+      ${isHost && !topup ? '<button class="btn primary" data-act="pvp-next">Chia ván mới ngay</button>' : ''}`;
   } else {
     const who = v.toActSeat !== null ? v.seats[v.toActSeat]?.name ?? '' : '';
     main = `<div class="waiting">${me?.inHand ? '' : 'Bạn chờ ván sau · '}${escapeHTML(who)} đang suy nghĩ…</div>`;
@@ -541,6 +563,7 @@ export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
     case 'pvp-start': c?.send({ t: 'host', cmd: 'start' }); break;
     case 'pvp-pause': c?.send({ t: 'host', cmd: 'pause' }); break;
     case 'pvp-resume': c?.send({ t: 'host', cmd: 'resume' }); break;
+    case 'pvp-next': c?.send({ t: 'host', cmd: 'next' }); break;
     case 'pvp-topup': c?.send({ t: 'topup' }); break;
     case 'pvp-sitout': c?.send({ t: 'sitOut' }); break;
     case 'pvp-sitin': c?.send({ t: 'sitIn' }); break;

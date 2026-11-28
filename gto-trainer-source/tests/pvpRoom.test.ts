@@ -202,3 +202,31 @@ describe('room', () => {
     expect(io2.last('c0', 'state')).toBeDefined();
   });
 });
+
+describe('room keeps moving without the platform timer', () => {
+  it('a ping after the pause deals the next hand even if tick/alarm never ran', () => {
+    const { io, room, send } = setup(2);
+    send('c0', { t: 'host', cmd: 'start' });
+    const v = io.last('c0', 'state')!.v;
+    send(`c${v.toActSeat}`, { t: 'act', handId: v.handId, a: 'fold' });
+    expect(room.table.phase).toBe('between');
+    const at = io.last('c0', 'state')!.v.nextHandAt!;
+    expect(at).toBeGreaterThan(T0);
+    send('c1', { t: 'ping', c: 1 }, at + 1); // no room.tick() call
+    expect(room.table.phase).toBe('hand');
+    expect(io.last('c0', 'state')!.v.handId).toBe(v.handId + 1);
+  });
+
+  it('host can deal the next hand at once; others cannot', () => {
+    const { io, room, send } = setup(2);
+    send('c0', { t: 'host', cmd: 'start' });
+    const v = io.last('c0', 'state')!.v;
+    send(`c${v.toActSeat}`, { t: 'act', handId: v.handId, a: 'fold' });
+    send('c1', { t: 'host', cmd: 'next' });
+    expect(io.last('c1', 'error')!.code).toBe('notHost');
+    expect(room.table.phase).toBe('between');
+    send('c0', { t: 'host', cmd: 'next' });
+    expect(room.table.phase).toBe('hand');
+    expect(room.table.handId).toBe(v.handId + 1);
+  });
+});

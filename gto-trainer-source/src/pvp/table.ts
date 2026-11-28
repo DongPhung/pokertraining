@@ -94,6 +94,8 @@ export interface TableView {
   pot: number;
   toActSeat: number | null;
   deadline: number | null;
+  /** between hands: when the next hand is dealt (server time) */
+  nextHandAt: number | null;
   /** present only when it is your turn */
   legal?: Legal;
   seats: (PublicSeat | null)[];
@@ -372,6 +374,15 @@ export class PvpTable {
     return true;
   }
 
+  /** Host: deal the next hand now instead of waiting out the pause after a hand. */
+  dealNow(byId: string, now = this.now): boolean {
+    this.now = now;
+    if (byId !== this.hostId || !this.started || this.paused) return false;
+    if (this.phase === 'between') { this.betweenUntil = now; this.tick(now); }
+    else if (this.phase === 'waiting') this.maybeStartWaiting(now);
+    return this.phase === 'hand';
+  }
+
   /** Pause after the current hand (or resume). */
   setPaused(byId: string, paused: boolean, now = this.now): boolean {
     if (byId !== this.hostId || !this.started) return false;
@@ -473,6 +484,7 @@ export class PvpTable {
       pot: h ? h.pot : 0,
       toActSeat: h ? this.handSeats[h.toAct] : null,
       deadline: h ? this.deadline : null,
+      nextHandAt: this.phase === 'between' ? this.betweenUntil : null,
       seats,
       lastResult: this.phase === 'between' ? this.lastResult : null,
       blinds: { sb: PVP_SB, bb: PVP_BB },

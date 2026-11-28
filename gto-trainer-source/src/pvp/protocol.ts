@@ -14,7 +14,7 @@ export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const ROOM_CODE_LENGTH = 6;
 
 export type ActType = 'fold' | 'check' | 'call' | 'bet' | 'raise';
-export type HostCmd = 'start' | 'pause' | 'resume' | 'kick';
+export type HostCmd = 'start' | 'pause' | 'resume' | 'kick' | 'next';
 
 export type ClientMsg =
   | { t: 'hello'; name: string; token?: string; seat?: number }
@@ -60,7 +60,7 @@ export const CLOSE = {
 } as const;
 
 const ACT_TYPES: readonly string[] = ['fold', 'check', 'call', 'bet', 'raise'];
-const HOST_CMDS: readonly string[] = ['start', 'pause', 'resume', 'kick'];
+const HOST_CMDS: readonly string[] = ['start', 'pause', 'resume', 'kick', 'next'];
 const isInt = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x);
 const isSeat = (x: unknown): x is number => isInt(x) && x >= 0 && x < 8;
 
