@@ -1,15 +1,18 @@
-import { Hand, type Action, type LoggedAction } from '../engine/game';
+import type { Hand, Action } from '../engine/game';
 import { evaluate } from '../engine/evaluator';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, comboIndex, COMBO_CLASS } from '../gto/combos';
 import { NUM_CLASSES } from '../gto/handclass';
-import type { PathStep, PFSpot } from '../gto/postflopSolver';
+import type { PathStep, PFSpot, PFAct } from '../gto/postflopSolver';
 import type { PFNode } from '../gto/pfShared';
 import { pfSolve, pfQuery, pfFree, pfReach, deviceSpeed } from '../gto/solverClient';
+import { classifyFlopSpot } from '../gto/flopSpots';
+import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type BookAct } from '../gto/flopBook';
+import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
 import { profilePostflop } from './profiles';
-import { adviseClass, postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
+import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
+import { preflopRanges, probOf, FLOOR } from './rangeInfer';
 import { matchOption } from '../trainer/trainer';
 
-const FLOOR = 0.02; // keep a little weight for actions the model thinks unlikely (players deviate)
 // ---------------- bet tree / solve budgets ----------------
 export type TreeMode = 'auto' | 'compact' | 'full';
 export type TreeName = 'compact' | 'full';
@@ -17,6 +20,14 @@ export type TreeName = 'compact' | 'full';
 export const TURN_PARAMS: Record<TreeName, { ms: number; iters: number; combos: number; sample: number }> = {
   compact: { ms: 2200, iters: 160, combos: 220, sample: 0 },
   full: { ms: 2600, iters: 800, combos: 200, sample: 4 },
+};
+/**
+ * Flop solve at the table (no pre-solved data for the spot): time budget, iteration cap, combos kept
+ * per range (spread over the hand classes), turn cards dealt per iteration.
+ */
+export const FLOP_PARAMS: Record<TreeName, { ms: number; iters: number; combos: number; sample: number }> = {
+  compact: { ms: 2500, iters: 1500, combos: 150, sample: 3 },
+  full: { ms: 3000, iters: 1500, combos: 150, sample: 3 },
 };
 /** The river is re-solved with the full river tree once the card is dealt (real pot and stacks). */
 export const RIVER_SOLVE_MS = 900;
@@ -32,33 +43,82 @@ export const TURN_MAX_COMBOS = TURN_PARAMS.compact.combos;
 let treeMode: TreeMode = 'auto';
 export function setTreeMode(m: TreeMode) { treeMode = m; }
 export function getTreeMode(): TreeMode { return treeMode; }
-/** Tree the next turn solve will use. */
+/** Tree the next turn (or flop) solve will use. */
 export async function chosenTree(): Promise<TreeName> {
   if (treeMode !== 'auto') return treeMode;
   return (await deviceSpeed()) <= FULL_TREE_MAX_BENCH_MS ? 'full' : 'compact';
 }
 
-function toAction(e: LoggedAction): Action {
-  if (e.type === 'bet' || e.type === 'raise') return { type: e.type, to: e.to };
-  return { type: e.type as Action['type'] };
-}
+/**
+ * Flop play in heads-up pots:
+ *  auto  — pre-solved data for the common cash spots, a solve at the table for the rest
+ *  book  — pre-solved data only (other spots: the old equity policy, no waiting)
+ *  solve — always solve at the table
+ *  off   — the old equity policy everywhere
+ */
+export type FlopMode = 'auto' | 'book' | 'solve' | 'off';
+let flopMode: FlopMode = 'auto';
+export function setFlopMode(m: FlopMode) { flopMode = m; }
+export function getFlopMode(): FlopMode { return flopMode; }
 
-function solveNote(s: { iterations: number; conv: number; tree: TreeName; street: 2 | 3 }): string {
-  const tree = s.street === 3 ? 'river giải lại, 33/75/125%, raise 2.5x' : s.tree === 'full' ? 'cây đầy đủ 33/75/125%, raise 2.5x' : 'cây gọn 66%';
-  const conv = Number.isFinite(s.conv) ? `, độ lệch Nash ~${(Math.max(0, s.conv) * 100).toFixed(1)}% pot${s.street === 2 ? ' ở turn' : ''}` : '';
+function solveNote(s: { iterations: number; conv: number; tree: TreeName; street: 1 | 2 | 3 }): string {
+  const tree = s.street === 3 ? 'river giải lại, 33/75/125%, raise 2.5x'
+    : s.street === 1 ? (s.tree === 'full' ? 'flop 33/75%, IP thêm 125%, raise 2.5x; turn 75%; river tính theo equity' : 'cây gọn: flop 33%, IP thêm 75%, raise 3x; turn 66%; river tính theo equity')
+      : s.tree === 'full' ? 'cây đầy đủ 33/75/125%, raise 2.5x' : 'cây gọn 66%';
+  const where = s.street === 1 ? ' ở flop' : s.street === 2 ? ' ở turn' : '';
+  const conv = Number.isFinite(s.conv) ? `, độ lệch Nash ~${(Math.max(0, s.conv) * 100).toFixed(1)}% pot${where}` : '';
   return `${s.iterations} vòng lặp, ${tree}${conv}`;
 }
 
-/** Probability that a player with option set `adv` takes `key`. */
-function probOf(adv: Advice, key: string): number {
-  let p = 0;
-  for (const o of adv.options) if (o.key === key || (key === 'allin' && o.key === 'call' && adv.options.every(x => x.key !== 'allin'))) p += o.freq;
-  return p;
+type TreeAct = Pick<PFAct, 'kind' | 'frac' | 'mult' | 'label'> | BookAct;
+
+/** The real action (and option key) a tree action stands for at the current decision. */
+function realAction(h: Hand, seat: number, x: TreeAct): { key: AdviceOption['key']; action: Action } {
+  const L = h.legal();
+  let action: Action;
+  if (x.kind === 'fold') action = { type: 'fold' };
+  else if (x.kind === 'check') action = { type: 'check' };
+  else if (x.kind === 'call') action = { type: 'call' };
+  else if (x.kind === 'allin') action = { type: L.isBet ? 'bet' : 'raise', to: L.maxTo };
+  else if (x.kind === 'raise') {
+    // raise to mult × the bet faced (real amounts may differ a little from the tree)
+    const to = Math.round((x.mult ?? 2.5) * h.currentBet);
+    action = { type: 'raise', to: Math.min(L.maxTo, Math.max(L.minTo, to)) };
+  } else {
+    const to = Math.round(h.streetBet[seat] + x.frac * h.pot);
+    action = { type: L.isBet ? 'bet' : 'raise', to: Math.min(L.maxTo, Math.max(L.minTo, to)) };
+  }
+  const key = ((x.kind === 'bet' || x.kind === 'raise') && (action.to ?? 0) >= L.maxTo ? 'allin' : x.kind) as AdviceOption['key'];
+  return { key, action };
+}
+
+/** Chips a bet/raise adds, as a share of the pot before it (the tree's `frac`). */
+function actionFrac(h: Hand, a: Action): number {
+  const L = h.legal();
+  const to = Math.min(L.maxTo, Math.max(L.minTo, a.to ?? L.minTo));
+  return (to - h.streetBet[h.toAct]) / Math.max(1, h.pot);
+}
+
+interface FlopState {
+  src: 'book' | 'solve' | 'policy';
+  valid: boolean;
+  // pre-solved data
+  spot?: BookSpot;
+  rep?: number; // representative flop index
+  path: number[];
+  node: number; // book node index at the current decision (-1: not stored)
+  // table solve
+  sid?: number;
+  iterations?: number;
+  conv?: number;
+  tree?: TreeName;
+  spath: PathStep[];
 }
 
 /**
- * Per-hand model for heads-up pots: tracks both players' ranges (as the bots model them),
- * runs the flop policy per combo, and a turn/river solver once the pot is heads-up on the turn.
+ * Per-hand model for heads-up pots: tracks both players' ranges (as the bots model them), plays the flop
+ * from pre-solved data or a flop solve (or the equity policy), and runs a turn/river solver once the pot
+ * is heads-up on the turn.
  */
 export class HandModel {
   readonly h: Hand;
@@ -67,7 +127,8 @@ export class HandModel {
   hu: [number, number] | null = null;
   ranges = new Map<number, Float64Array>();
   private initDone = false;
-  // postflop solve state
+  flop: FlopState | null = null;
+  // turn/river solve state
   solve: { sid: number; iterations: number; conv: number; tree: TreeName; street: 2 | 3; oop: number; ip: number; path: PathStep[]; riverAdded: boolean; valid: boolean } | null = null;
   private solving: Promise<void> | null = null;
   private flopCache = new Map<string, Map<number, Advice>>();
@@ -81,39 +142,42 @@ export class HandModel {
   private initRanges() {
     if (this.initDone) return;
     this.initDone = true;
-    const h = this.h;
-    if (h.street < 1) return;
-    const active = h.folded.map((f, i) => (f ? -1 : i)).filter(i => i >= 0);
-    if (active.length !== 2 || active.some(i => h.allIn[i] && h.stacks[i] === 0 && false)) return;
-    // replay preflop to get per-class action probabilities
-    const cls = new Map<number, Float64Array>(active.map(s => [s, new Float64Array(NUM_CLASSES).fill(1)]));
-    const r = new Hand({ stacks: h.startStacks, button: h.button, sb: h.sb, bb: h.bb, ante: h.ante, deck: h.deckOrder });
-    for (const e of h.log) {
-      if (e.street !== 0) break;
-      if (e.type === 'post-sb' || e.type === 'post-bb' || e.type === 'post-ante') continue;
-      if (r.toAct !== e.seat) break; // should not happen
-      const a = toAction(e);
-      if (cls.has(e.seat)) {
-        const key = matchOption(r, a);
-        const w = cls.get(e.seat)!;
-        for (let c = 0; c < NUM_CLASSES; c++) {
-          const adv = adviseClass(r, e.seat, c, this.ctx);
-          w[c] *= Math.max(FLOOR, probOf(adv, key));
-        }
-      }
-      r.act(a);
-    }
-    const blocked = (k: number) => h.board.slice(0, 3).some(c => c === COMBO_C1[k] || c === COMBO_C2[k]);
-    for (const s of active) {
-      const w = cls.get(s)!;
-      const comb = new Float64Array(NUM_COMBOS);
-      for (let k = 0; k < NUM_COMBOS; k++) comb[k] = blocked(k) ? 0 : w[COMBO_CLASS[k]];
-      this.ranges.set(s, comb);
-    }
-    this.hu = [active[0], active[1]];
+    const r = preflopRanges(this.h, this.ctx);
+    if (!r) return;
+    this.ranges = r;
+    this.hu = [...r.keys()] as [number, number];
   }
 
-  // ---------------- flop policy ----------------
+  // ---------------- flop source ----------------
+  private setupFlop(): FlopState | null {
+    if (this.flop || !this.hu || this.h.street !== 1) return this.flop;
+    const h = this.h;
+    const fresh = h.log.every(e => e.street !== 1);
+    const st: FlopState = { src: 'policy', valid: true, path: [], node: -1, spath: [] };
+    const spotId = this.ctx.cash ? classifyFlopSpot(h) : null;
+    if (fresh && (flopMode === 'auto' || flopMode === 'book') && bookHasSpot(spotId)) {
+      const spot = getBookSpot(spotId!);
+      const rep = nearestRepFlop(h.board.slice(0, 3));
+      if (spot && rep.idx >= 0) { st.src = 'book'; st.spot = spot; st.rep = rep.idx; st.node = spot.byPath.get('') ?? -1; }
+    }
+    if (st.src === 'policy' && fresh && (flopMode === 'auto' || flopMode === 'solve')) st.src = 'solve';
+    this.flop = st;
+    return st;
+  }
+
+  /** Is the flop played from the pre-solved data / a solve right now? */
+  flopSource(): 'book' | 'solve' | 'policy' | null {
+    if (this.h.street !== 1) return null;
+    this.initRanges();
+    const f = this.setupFlop();
+    if (!f) return null;
+    if (!f.valid) return 'policy';
+    if (f.src === 'book' && f.node < 0) return 'policy';
+    if (f.src === 'solve' && f.sid === undefined) return 'policy';
+    return f.src;
+  }
+
+  // ---------------- flop policy (equity) ----------------
   /** Monte Carlo equity of each combo in `mine` vs weighted `opp` on the current board (to the river). */
   private comboEquities(mine: Float64Array, opp: Float64Array, samples = 40): Map<number, number> {
     const board = this.h.board;
@@ -156,11 +220,7 @@ export class HandModel {
     return out;
   }
 
-  /** Flop policy for every combo of `seat` at the current decision (cached per decision). */
-  private flopPolicies(seat: number): Map<number, Advice> {
-    const key = `${this.h.log.length}:${seat}`;
-    let m = this.flopCache.get(key);
-    if (m) return m;
+  private equityPolicies(seat: number): Map<number, Advice> {
     const opp = this.hu![0] === seat ? this.hu![1] : this.hu![0];
     const mine = this.ranges.get(seat)!, oppR = this.ranges.get(opp)!;
     const eqs = this.comboEquities(mine, oppR);
@@ -170,32 +230,139 @@ export class HandModel {
       const tmp = new Float64Array(NUM_COMBOS); tmp[real] = 1;
       for (const [k, v] of this.comboEquities(tmp, oppR)) eqs.set(k, v);
     }
-    m = new Map();
+    const m = new Map<number, Advice>();
     for (const [k, e] of eqs) {
       m.set(k, postflopPolicy(this.h, seat, COMBO_CLASS[k], e,
         `Policy flop: equity ~${(e * 100).toFixed(0)}% vs range đối thủ (cập nhật theo hành động)`));
     }
+    return m;
+  }
+
+  // ---------------- flop: pre-solved data ----------------
+  private bookAdvice(seat: number, combo: number, cacheByBucket?: Map<number, Advice>): Advice | null {
+    const f = this.flop!, spot = f.spot!, node = spot.nodes[f.node];
+    const h = this.h;
+    const bucket = flopBucket(COMBO_C1[combo], COMBO_C2[combo], h.board);
+    const hit = cacheByBucket?.get(bucket);
+    if (hit) return hit;
+    const e = bookEntry(spot, f.rep!, f.node, bucket);
+    if (!e) return null;
+    const potBB = h.pot / h.bb;
+    const options: AdviceOption[] = node.acts.map((x, i) => {
+      const { key, action } = realAction(h, seat, x);
+      return { key, label: x.label, action, freq: e.strat[i], ev: -e.loss[i] * potBB };
+    });
+    const same = e.bucket === bucket ? '' : ` (nhóm này không có trên flop mẫu, dùng nhóm gần nhất: ${BUCKET_NAMES[e.bucket]})`;
+    const adv: Advice = {
+      source: 'solver', kind: 'postflop', handClass: COMBO_CLASS[combo], unit: 'bb', game: 'cash',
+      note: `Flop HU chip EV · dữ liệu giải trước: ${spot.label}, flop mẫu ${REP_FLOPS[f.rep!]} (gần nhất với flop này) · nhóm tay: ${BUCKET_NAMES[bucket]}${same} · EV trung bình theo nhóm tay, tính so với nước tốt nhất`,
+      options, restLabel: h.legal().toCall > 0 ? 'Fold' : 'Check',
+    };
+    cacheByBucket?.set(bucket, adv);
+    return adv;
+  }
+
+  /** Grid layers of the book strategy over the acting player's range. */
+  private bookLayers(seat: number): { layers: GridLayer[]; present: Float64Array } {
+    const f = this.flop!, node = f.spot!.nodes[f.node];
+    const w = this.ranges.get(seat)!;
+    const nA = node.acts.length;
+    const num = Array.from({ length: nA }, () => new Float64Array(NUM_CLASSES)), den = new Float64Array(NUM_CLASSES);
+    const byBucket = new Map<number, number[]>();
+    for (let k = 0; k < NUM_COMBOS; k++) {
+      if (!(w[k] > 0)) continue;
+      const b = flopBucket(COMBO_C1[k], COMBO_C2[k], this.h.board);
+      let s = byBucket.get(b);
+      if (!s) { s = bookEntry(f.spot!, f.rep!, f.node, b)?.strat ?? new Array(nA).fill(1 / nA); byBucket.set(b, s); }
+      const c = COMBO_CLASS[k];
+      den[c] += w[k];
+      for (let a = 0; a < nA; a++) num[a][c] += w[k] * s[a];
+    }
+    const present = Float64Array.from(den, d => (d > 0 ? 1 : 0));
+    const layers: GridLayer[] = [];
+    node.acts.forEach((x, a) => {
+      if (x.kind === 'fold' || x.kind === 'check') return;
+      layers.push({ label: x.label, color: x.kind === 'call' ? COLORS.call : x.kind === 'allin' ? COLORS.allin : COLORS.raise, freq: Float64Array.from(den, (d, c) => (d > 0 ? num[a][c] / d : 0)) });
+    });
+    return { layers, present };
+  }
+
+  // ---------------- flop: per-combo policies (range tracking) ----------------
+  /** Policy of every combo of `seat` at the current flop decision (cached per decision). */
+  private async flopPolicies(seat: number): Promise<Map<number, Advice>> {
+    const key = `${this.h.log.length}:${seat}`;
+    const hit = this.flopCache.get(key);
+    if (hit) return hit;
+    let m: Map<number, Advice> | null = null;
+    const src = this.flopSource();
+    const f = this.flop;
+    if (src === 'book' && f) {
+      m = new Map();
+      const byBucket = new Map<number, Advice>();
+      const w = this.ranges.get(seat)!;
+      const real = comboIndex(this.h.hole[seat][0], this.h.hole[seat][1]);
+      for (let k = 0; k < NUM_COMBOS; k++) {
+        if (!(w[k] > 0) && k !== real) continue;
+        const a = this.bookAdvice(seat, k, byBucket);
+        if (a) m.set(k, a);
+      }
+      if (!m.has(real)) { f.valid = false; m = null; }
+    } else if (src === 'solve' && f) {
+      const node = await pfQuery(f.sid!, f.spath, []);
+      if (node) m = this.solvePolicies(seat, node);
+      else f.valid = false;
+    }
+    if (!m) m = this.equityPolicies(seat);
     this.flopCache.set(key, m);
     return m;
   }
 
-  /** The policy each combo of `seat` follows as the model believes (profile applied for bots). */
-  private modelPolicy(seat: number, combo: number): Advice | undefined {
-    const adv = this.flopPolicies(seat).get(combo);
+  /** Per-combo advice from a flop solve node; combos dropped from the solve get their class average. */
+  private solvePolicies(seat: number, node: PFNode): Map<number, Advice> {
+    const h = this.h, nA = node.acts.length;
+    const opts = node.acts.map(x => realAction(h, seat, x));
+    const mk = (freq: number[]): Advice => ({
+      source: 'solver', kind: 'postflop', handClass: 0, note: '',
+      options: node.acts.map((x, i) => ({ key: opts[i].key, label: x.label, action: opts[i].action, freq: freq[i] })),
+    });
+    const m = new Map<number, Advice>();
+    const clsNum = Array.from({ length: nA }, () => new Float64Array(NUM_CLASSES)), clsDen = new Float64Array(NUM_CLASSES);
+    node.combos.forEach((c, j) => {
+      const freq = node.strategy.map(s => s[j]);
+      m.set(c, mk(freq));
+      const r = node.reach[j] + 1e-9, cl = COMBO_CLASS[c];
+      clsDen[cl] += r;
+      for (let a = 0; a < nA; a++) clsNum[a][cl] += r * freq[a];
+    });
+    const w = this.ranges.get(seat)!;
+    for (let k = 0; k < NUM_COMBOS; k++) {
+      if (!(w[k] > 0) || m.has(k)) continue;
+      const cl = COMBO_CLASS[k];
+      if (clsDen[cl] > 0) m.set(k, mk(clsNum.map(x => x[cl] / clsDen[cl])));
+    }
+    return m;
+  }
+
+  /** The policy a combo of `seat` follows as the model believes (profile applied for bots). */
+  private bend(seat: number, adv: Advice | undefined): Advice | undefined {
     const cash = this.ctx.cash;
     if (!adv || !cash || seat === cash.hero) return adv;
     return profilePostflop(adv, cash.profiles[seat] ?? 'gto');
   }
 
-  // ---------------- turn/river solver ----------------
+  // ---------------- solves ----------------
   needsPrepare(): boolean {
     const h = this.h;
-    if (h.finished || h.street < 2) return false;
+    if (h.finished || h.street < 1) return false;
     this.initRanges();
     if (!this.hu || this.solving) return false;
     if (this.hu.some(s => h.folded[s])) return false;
     if (this.hu.some(s => h.stacks[s] === 0)) return false;
     const fresh = h.log.filter(e => e.street === h.street).length === 0;
+    if (h.street === 1) {
+      const f = this.setupFlop();
+      return !!f && f.src === 'solve' && f.sid === undefined && f.valid && fresh;
+    }
     if (h.street === 2) return !this.solve && fresh;
     // river: re-solve with the full river tree from the turn solve's ranges
     return h.street === 3 && fresh && !!this.solve && this.solve.valid && this.solve.street === 2;
@@ -227,7 +394,22 @@ export class HandModel {
     const h = this.h;
     const [oop, ip] = this.seatsOrder();
     this.solving = (async () => {
+      if (h.street === 1) {
+        const f = this.flop!;
+        const tree = await chosenTree();
+        const P = FLOP_PARAMS[tree];
+        const spot: PFSpot = {
+          ...this.baseSpot(oop, ip),
+          board: h.board.slice(0, 3),
+          ranges: [Array.from(this.ranges.get(oop)!), Array.from(this.ranges.get(ip)!)],
+          maxCombos: P.combos, tree, turnSample: P.sample,
+        };
+        const r = await pfSolve(spot, { timeMs: P.ms, maxIters: P.iters });
+        Object.assign(f, { sid: r.sid, iterations: r.iterations, conv: r.conv, tree });
+        return;
+      }
       if (h.street === 2) {
+        if (this.flop?.sid !== undefined) { pfFree(this.flop.sid); this.flop.sid = undefined; this.flop.valid = false; }
         const tree = await chosenTree();
         const P = TURN_PARAMS[tree];
         const spot: PFSpot = {
@@ -258,7 +440,10 @@ export class HandModel {
     try { await this.solving; } finally { this.solving = null; }
   }
 
-  dispose() { if (this.solve) pfFree(this.solve.sid); }
+  dispose() {
+    if (this.solve) pfFree(this.solve.sid);
+    if (this.flop?.sid !== undefined) pfFree(this.flop.sid);
+  }
 
   private syncRiver() {
     const s = this.solve!;
@@ -273,7 +458,7 @@ export class HandModel {
     if (key === 'fold') return find('fold');
     if (key === 'check') return find('check');
     if (key === 'call') return find('call');
-    if (key === 'allin') return find('allin');
+    if (key === 'allin') { const i = find('allin'); if (i >= 0) return i; }
     // bet/raise of some size: closest by chips added (all-in counts as its own size)
     const to = Math.min(L.maxTo, Math.max(L.minTo, a.to ?? L.minTo));
     const add = to - h.streetBet[h.toAct];
@@ -294,14 +479,28 @@ export class HandModel {
     this.initRanges();
     if (!this.hu || !this.hu.includes(seat)) return;
     if (h.street === 1) {
-      const pol = this.flopPolicies(seat);
+      if (this.solving) await this.solving;
+      const pol = await this.flopPolicies(seat);
       const key = matchOption(h, a);
       const w = this.ranges.get(seat)!;
       for (let k = 0; k < NUM_COMBOS; k++) {
         if (!(w[k] > 0)) continue;
-        const adv = pol.get(k) ? this.modelPolicy(seat, k) : undefined;
+        const adv = this.bend(seat, pol.get(k));
         if (!adv) { w[k] = 0; continue; }
         w[k] *= Math.max(FLOOR, probOf(adv, key));
+      }
+      // follow the action in the pre-solved tree / the flop solve
+      const f = this.flop;
+      const src = this.flopSource();
+      if (f && src === 'book') {
+        const node = f.spot!.nodes[f.node];
+        const idx = mapBookAction(node, key, actionFrac(h, a));
+        if (idx < 0) f.valid = false;
+        else { f.path.push(idx); f.node = f.spot!.byPath.get(f.path.join(',')) ?? -1; }
+      } else if (f && src === 'solve') {
+        const node = await pfQuery(f.sid!, f.spath, []);
+        const idx = node ? this.mapAction(node, a) : -1;
+        if (idx < 0) f.valid = false; else f.spath.push({ a: idx });
       }
       return;
     }
@@ -322,31 +521,40 @@ export class HandModel {
     this.initRanges();
     if (!this.hu || !this.hu.includes(seat)) return null;
     const combo = comboIndex(h.hole[seat][0], h.hole[seat][1]);
-    if (h.street === 1) return this.flopPolicies(seat).get(combo) ?? null;
     if (this.solving) await this.solving;
+    if (h.street === 1) {
+      const src = this.flopSource();
+      const f = this.flop;
+      if (src === 'book' && f) {
+        const adv = this.bookAdvice(seat, combo);
+        if (adv) return { ...adv, ...this.bookLayers(seat) };
+        f.valid = false;
+      } else if (src === 'solve' && f) {
+        const node = await pfQuery(f.sid!, f.spath, [combo]);
+        const adv = node ? this.nodeAdvice(seat, combo, node,
+          `Solver flop HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote({ iterations: f.iterations!, conv: f.conv!, tree: f.tree!, street: 1 })})`) : null;
+        if (adv) return adv;
+        f.valid = false;
+      }
+      return (await this.flopPolicies(seat)).get(combo) ?? null;
+    }
     if (!this.solve || !this.solve.valid) return null;
     this.syncRiver();
     const node = await pfQuery(this.solve.sid, this.solve.path, [combo]);
     if (!node) { this.solve.valid = false; return null; }
-    const strat = node.combos.indexOf(combo) >= 0 ? node.strategy.map(s => s[node.combos.indexOf(combo)]) : null;
+    return this.nodeAdvice(seat, combo, node,
+      `Solver ${h.street === 2 ? 'turn' : 'river'} HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote(this.solve)})`);
+  }
+
+  /** Advice for a combo at a solved decision node (strategy, EV of every action, range grid). */
+  private nodeAdvice(seat: number, combo: number, node: PFNode, note: string): Advice | null {
+    const h = this.h;
+    const j = node.combos.indexOf(combo);
+    const strat = j >= 0 ? node.strategy.map(s => s[j]) : null;
     const evs = node.evs[combo];
     if (!strat || !evs) return null;
-    const L = h.legal();
     const opts: AdviceOption[] = node.acts.map((x, i) => {
-      let action: Action;
-      if (x.kind === 'fold') action = { type: 'fold' };
-      else if (x.kind === 'check') action = { type: 'check' };
-      else if (x.kind === 'call') action = { type: 'call' };
-      else if (x.kind === 'allin') action = { type: L.isBet ? 'bet' : 'raise', to: L.maxTo };
-      else if (x.kind === 'raise') {
-        // raise to mult × the bet faced (real amounts may differ a little from the tree)
-        const to = Math.round((x.mult ?? 2.5) * h.currentBet);
-        action = { type: 'raise', to: Math.min(L.maxTo, Math.max(L.minTo, to)) };
-      } else {
-        const to = Math.round(h.streetBet[seat] + x.frac * h.pot);
-        action = { type: L.isBet ? 'bet' : 'raise', to: Math.min(L.maxTo, Math.max(L.minTo, to)) };
-      }
-      const key = ((x.kind === 'bet' || x.kind === 'raise') && (action.to ?? 0) >= L.maxTo ? 'allin' : x.kind) as AdviceOption['key'];
+      const { key, action } = realAction(h, seat, x);
       return { key, label: x.label, action, freq: strat[i], ev: evs[i] };
     });
     // snap clear EV winners (residual mixing of a short solve)
@@ -358,12 +566,11 @@ export class HandModel {
     const layers: GridLayer[] = [];
     const facing = node.toCall > 0;
     const present = new Float64Array(NUM_CLASSES);
-    node.combos.forEach((c, j) => { if (node.reach[j] > 1e-9) present[COMBO_CLASS[c]] = 1; });
+    node.combos.forEach((c, k) => { if (node.reach[k] > 1e-9) present[COMBO_CLASS[c]] = 1; });
     node.acts.forEach((x, i) => {
       if (x.kind === 'fold' || x.kind === 'check') return;
       const num = new Float64Array(NUM_CLASSES), den = new Float64Array(NUM_CLASSES);
-      node.combos.forEach((c, j) => { const r = node.reach[j]; num[COMBO_CLASS[c]] += r * node.strategy[i][j]; });
-      node.combos.forEach((c, j) => { den[COMBO_CLASS[c]] += node.reach[j]; });
+      node.combos.forEach((c, k) => { const r = node.reach[k]; num[COMBO_CLASS[c]] += r * node.strategy[i][k]; den[COMBO_CLASS[c]] += r; });
       const f = new Float64Array(NUM_CLASSES);
       for (let c = 0; c < NUM_CLASSES; c++) f[c] = den[c] > 0 ? num[c] / den[c] : 0;
       layers.push({ label: x.label, color: x.kind === 'call' ? COLORS.call : x.kind === 'allin' ? COLORS.allin : COLORS.raise, freq: f });
@@ -371,8 +578,17 @@ export class HandModel {
     return {
       source: 'solver', kind: 'postflop', handClass: COMBO_CLASS[combo],
       unit: this.ctx.cash ? 'bb' : '$', game: this.ctx.cash ? 'cash' : 'tour',
-      note: `Solver ${h.street === 2 ? 'turn' : 'river'} HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote(this.solve)})`,
-      options: opts, layers, present, restLabel: facing ? 'Fold' : 'Check',
+      note, options: opts, layers, present, restLabel: facing ? 'Fold' : 'Check',
     };
+  }
+
+  /** Short description of the flop source for the status line (null outside a heads-up flop). */
+  flopLabel(): string | null {
+    const src = this.flopSource();
+    if (!src) return null;
+    const f = this.flop!;
+    if (src === 'book') return `Flop: dữ liệu giải trước (${f.spot!.label}, flop mẫu ${REP_FLOPS[f.rep!]})`;
+    if (src === 'solve') return 'Flop: giải lúc chơi';
+    return null;
   }
 }

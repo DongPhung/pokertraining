@@ -6,12 +6,12 @@ Thứ tự sắp theo nguyên tắc: **việc nhỏ mà giúp luyện ngay thì 
 
 ## Cách bắt đầu mỗi session
 
-Nguồn chính là repo GitHub công khai https://github.com/youngmsg5/pokertraining (không cần máy tính của user bật). Bố cục repo: `gto-trainer-source/` (mã nguồn), `gto-trainer-pwa/` (bản PWA đã build), `gto-trainer.html` (bản 1 file), `TRANG-THAI.md`, `KE-HOACH.md`.
+Nguồn chính là repo GitHub https://github.com/DongPhung/pokertraining (chuyển từ youngmsg5 ngày 28/11/2026; không cần máy tính của user bật). Bố cục repo: `gto-trainer-source/` (mã nguồn), `gto-trainer-pwa/` (bản PWA đã build), `gto-trainer.html` (bản 1 file), `TRANG-THAI.md`, `KE-HOACH.md`.
 
 1. Mở chat trong Project "Poker", nói số session muốn làm (ví dụ "làm S2").
-2. Claude clone repo, vào `gto-trainer-source/`, chạy `npm install` và `npm test` để chắc đang có đúng 44 test pass (hoặc số test của lần gần nhất) trước khi sửa.
+2. Claude clone repo, vào `gto-trainer-source/`, chạy `npm install` và `npm test` để chắc đang có đúng 55 test pass (hoặc số test của lần gần nhất) trước khi sửa. Test chạy ~2 phút.
 3. Cuối session: `npm test`, `npm run typecheck`, `npm run build`, `npm run build:pwa`. Cập nhật mã nguồn, chép `dist/index.html` thành `gto-trainer.html` và nội dung `dist-pwa/` vào `gto-trainer-pwa/`, cập nhật `TRANG-THAI.md` và tài liệu trạng thái trong Project, đánh dấu session đã xong ở file này.
-4. Đưa thay đổi lên repo: nếu Claude đẩy được thì đẩy thẳng lên `main` (hoặc một nhánh nếu user muốn xem trước); nếu bị từ chối (403) thì gửi file cho user tải lên tay. Ở S3 (28/11/2026) việc đẩy bị từ chối vì repo chưa nằm trong quyền GitHub của session: muốn Claude tự đẩy thì cấp quyền ghi repo cho Claude (GitHub app / nguồn của session) trước khi bắt đầu.
+4. Đưa thay đổi lên repo: nếu Claude đẩy được thì đẩy thẳng lên `main` (hoặc một nhánh nếu user muốn xem trước); nếu bị từ chối (403) thì gửi file cho user tải lên tay. Ở S3 việc đẩy bị từ chối vì repo cũ chưa nằm trong quyền GitHub của session; từ S4 (repo DongPhung/pokertraining) Claude đẩy thẳng lên `main` được. Proxy của session không cho xoá nhánh trên GitHub (403), nên Claude không tạo nhánh tạm.
 5. Nếu game đã lên Netlify hoặc GitHub Pages: cập nhật bản PWA ở đó.
 
 ---
@@ -80,6 +80,17 @@ Cần chốt hướng ở đầu session:
 
 **Phụ thuộc:** nên làm sau S3 để flop và turn dùng chung một bộ size.
 
+**Đã xong 28/11/2026** theo hướng kết hợp A + B. Ngưỡng chốt đầu session: bản 1 file ≤ 600 KB; spot có dữ liệu giải trước không phải chờ; spot giải lúc chơi chờ ≤ ~3 giây trên máy nhanh. Kết quả:
+- Solver mở rộng xuống flop (`postflopSolver.ts`): lá turn là chance node (lấy mẫu mỗi vòng lặp), turn có 1 size, river không cược mà tính equity chính xác trên mọi lá river. Flop dùng cùng bộ size với turn. All-in sâu (> 4 pot ở flop, > 2 pot ở turn) bị bỏ khỏi cây flop.
+- A: 5 spot cash 100bb × 29 flop mẫu, giải offline (~300 combo mỗi bên, 30 giây mỗi lời giải, độ lệch trung vị 1,5% pot). Lưu theo 21 nhóm tay, 4 bit mỗi số, ~112 KB. Bản 1 file 591 KB.
+- B: mọi spot khác giải trong Web Worker, 150 combo, 3 giây (cây đầy đủ, lệch ~4–5% pot ở pot mở đơn) / 2,5 giây (cây gọn, ~2,6–3%). Đo trong Chrome: chờ 2,3–2,7 giây mỗi flop.
+- Sửa kèm: giảm range cho lời giải flop theo lớp tay, giữ tổng trọng số và rải đều chất. Cách cắt cũ (giữ combo trọng số cao nhất, hoà thì theo chỉ số) nghiêng về lá nhỏ và chất nhép khi range có nhiều trọng số bằng nhau. Lời giải turn/river vẫn dùng cách cũ, vì sau flop trọng số đã khác nhau.
+- Bot dùng chiến lược flop đã giải trong pot 2 người; trainer chấm flop theo EV; ⚙ "Solver flop": Tự động / Chỉ dữ liệu giải trước / Luôn giải lúc chơi / Tắt.
+- Test: 55 pass (11 test mới trong `tests/flop.test.ts`: nhóm tay, ghép flop mẫu, equity showdown so với đếm tay, hội tụ, giảm range, giải mã dữ liệu, tích hợp bot/trainer ở cash và giải đấu).
+- Bot đấu bot: xem `TRANG-THAI.md`.
+- Còn mở: lời giải flop không có cược river nên tay mạnh hay overbet ở flop; dữ liệu A chỉ có 100bb và theo nhóm tay; chưa đo trên điện thoại thật.
+
+
 ---
 
 ## S5 — Preflop nhiều người (nặng)
@@ -125,6 +136,6 @@ Cần chốt hướng ở đầu session:
 | S1 | Xuất/nhập dữ liệu, sửa 360px, lên Netlify | Nhỏ | Chưa làm |
 | S2 | Bài thật trong tab Luyện, luyện lại lỗi | Vừa | Chưa làm |
 | S3 | Nhiều size postflop turn/river | Vừa–nặng | Xong 28/11/2026 |
-| S4 | Solver flop | Nặng | Chưa làm |
+| S4 | Solver flop | Nặng | Xong 28/11/2026 |
 | S5 | Preflop nhiều người | Nặng | Chưa làm |
 | S6 | Node-lock khai thác postflop | Vừa | Chưa làm |

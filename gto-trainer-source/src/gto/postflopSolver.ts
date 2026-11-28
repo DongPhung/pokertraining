@@ -1,10 +1,14 @@
 import { evaluate } from '../engine/evaluator';
 import { icm } from './icm';
-import { NUM_COMBOS, COMBO_C1, COMBO_C2 } from './combos';
+import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS } from './combos';
 
 /**
- * Heads-up turn/river solver (Discounted CFR, vectorized over hand combos) with ICM utilities.
+ * Heads-up flop/turn/river solver (Discounted CFR, vectorized over hand combos) with ICM utilities.
  * Player 0 = out of position (acts first), player 1 = in position.
+ * Flop solves (3-card board): flop betting with the `flop` tree, every turn card as a chance node
+ * (sampled per iteration), a small `turnInFlop` tree on the turn, and no river betting: a hand that
+ * reaches the end of the turn is valued by its exact equity over the river cards (the turn is re-solved
+ * with the full tree once the card is dealt).
  * The bet tree is configurable per street (see `BetTree`): bet sizes as pot fractions for an OOP lead and
  * for IP after a check, one raise size as a multiple of the bet faced, and all-in always available.
  * Sizes too close to all-in (or to each other) are dropped so the tree stays small at low SPR.
@@ -16,6 +20,11 @@ export interface StreetTree {
 }
 export interface BetTree {
   name: string;
+  /** flop sizes (flop solves) */
+  flop: StreetTree;
+  /** turn sizes used inside a flop solve (the turn is re-solved with `turn` once the card is dealt) */
+  turnInFlop: StreetTree;
+
   turn: StreetTree;
   river: StreetTree;
   /** river sizes used inside a turn solve (the river is re-solved with `river` once the card is dealt) */
@@ -27,14 +36,18 @@ export interface BetTree {
 /** Old tree (≤ S2): turn 66%, river 60%, raises all-in only. Fast on any phone. */
 export const TREE_COMPACT: BetTree = {
   name: 'compact',
+  flop: { oopBet: [0.33], ipBet: [0.33, 0.75], raise: [3] },
+  turnInFlop: { oopBet: [0.66], ipBet: [0.66], raise: [] },
   turn: { oopBet: [0.66], ipBet: [0.66], raise: [] },
   river: { oopBet: [0.33, 0.75], ipBet: [0.33, 0.75, 1.25], raise: [2.5] },
   riverInTurn: { oopBet: [0.6], ipBet: [0.6], raise: [] },
   maxRaises: 3,
 };
-/** S3 tree: turn/river 33% / 75% / 125%, raise 2.5x or all-in. */
+/** S3 tree: turn/river 33% / 75% / 125%, raise 2.5x or all-in (S4: same sizes on the flop). */
 export const TREE_FULL: BetTree = {
   name: 'full',
+  flop: { oopBet: [0.33, 0.75], ipBet: [0.33, 0.75, 1.25], raise: [2.5] },
+  turnInFlop: { oopBet: [0.75], ipBet: [0.75], raise: [] },
   turn: { oopBet: [0.33, 0.75], ipBet: [0.33, 0.75, 1.25], raise: [2.5] },
   river: { oopBet: [0.33, 0.75, 1.25], ipBet: [0.33, 0.75, 1.25], raise: [2.5] },
   riverInTurn: { oopBet: [0.75], ipBet: [0.75], raise: [] },
@@ -44,9 +57,16 @@ export const TREES: Record<string, BetTree> = { compact: TREE_COMPACT, full: TRE
 
 /** Bets bigger than this share of the remaining stack become all-in only. */
 const NEAR_ALLIN = 0.7;
+/**
+ * Flop solves only: an all-in is offered on the flop when the stack behind is at most this many pots
+ * (and on the turn inside a flop solve at most TURN_IN_FLOP_ALLIN_POTS), or when no other size fits.
+ * Shoving 15+ pots is never part of the strategy and the extra lines slow the solve down.
+ */
+export const FLOP_ALLIN_POTS = 4;
+export const TURN_IN_FLOP_ALLIN_POTS = 2;
 
 export interface PFSpot {
-  board: number[]; // 4 (turn) or 5 (river) cards
+  board: number[]; // 3 (flop), 4 (turn) or 5 (river) cards
   ranges: [ArrayLike<number>, ArrayLike<number>]; // 1326 weights each: [OOP, IP]
   pot: number; // chips already in the middle (from everyone)
   stacks: [number, number]; // chips behind at the root (OOP, IP)
@@ -59,6 +79,8 @@ export interface PFSpot {
   tree?: BetTree | string;
   /** turn solve only: deal this many river cards per iteration (public chance sampling); 0 = all */
   riverSample?: number;
+  /** flop solve only: deal this many turn cards per iteration (public chance sampling); 0 = all */
+  turnSample?: number;
   /** cash game: utilities are chip results in bb (relative to the root) instead of ICM */
   chipEV?: boolean;
   bb?: number;
@@ -76,14 +98,18 @@ export function resolveTree(t: BetTree | string | undefined): BetTree {
 
 interface Players { idx: Int32Array; c1: Uint8Array; c2: Uint8Array; w: Float64Array; n: number; byCombo: Int32Array; withCard: Int32Array[] }
 
-interface DNode { k: 0; p: 0 | 1; acts: PFAct[]; ch: Node[]; reg: Float64Array; ss: Float64Array; sig: Float64Array; board: number[]; pot: number; toCall: number }
+type Arr = Float64Array | Float32Array;
+interface DNode { k: 0; p: 0 | 1; acts: PFAct[]; ch: Node[]; reg: Arr; ss: Arr; sig: Arr; board: number[]; pot: number; toCall: number }
 interface CNode { k: 1; cards: number[]; ch: Node[]; board: number[] }
 interface TNode { k: 2; fold: -1 | 0 | 1; board: number[]; u: [number[], number[]]; valid?: [Uint8Array, Uint8Array]; bi?: BoardInfo } // u[p]: fold → [value]; showdown → [win, lose, tie]
-type Node = DNode | CNode | TNode;
+/** flop solves: showdown valued by equity over the cards still to come (no more betting) */
+interface ENode { k: 3; board: number[]; u: [number[], number[]] }
+type Node = DNode | CNode | TNode | ENode;
 
 interface BoardInfo { rank: [Int32Array, Int32Array]; order: [Int32Array, Int32Array]; valid: [Uint8Array, Uint8Array] }
 
 export type PathStep = { a: number } | { card: number };
+type Street = 'flop' | 'turn' | 'river';
 
 export interface NodeInfo {
   player: 0 | 1;
@@ -113,6 +139,8 @@ export class PostflopSolver {
   readonly tree: BetTree;
   /** building river subtrees under a turn root */
   private inTurn = false;
+  /** flop solve (turn cards are chance nodes, river is an equity showdown) */
+  readonly inFlop: boolean;
   // public chance sampling (turn solves)
   private sampleK = 0;
   private sampleIdx: Int32Array | null = null;
@@ -122,19 +150,22 @@ export class PostflopSolver {
     this.spot = spot;
     this.tree = resolveTree(spot.tree);
     this.inTurn = spot.board.length === 4;
+    this.inFlop = spot.board.length === 3;
     const maxC = spot.maxCombos ?? 300;
-    this.pl = [0, 1].map(p => this.makePlayers(spot.ranges[p], spot.board, maxC, spot.mustKeep ?? [])) as [Players, Players];
+    this.pl = [0, 1].map(p => this.makePlayers(spot.ranges[p], spot.board, maxC, spot.mustKeep ?? [], this.inFlop)) as [Players, Players];
     this.same = [0, 1].map(p => {
       const me = this.pl[p], op = this.pl[1 - p];
       const s = new Int32Array(me.n);
       for (let i = 0; i < me.n; i++) s[i] = op.byCombo[me.idx[i]];
       return s;
     }) as [Int32Array, Int32Array];
-    this.root = this.build(spot.board.slice(), spot.board.length === 4 ? 'turn' : 'river', [0, 0], [0, 0], 0, 0);
+    this.conf = this.inFlop ? this.conflicts() : new Uint8Array(0); // only equity showdowns (flop solves) need it
+    this.root = this.build(spot.board.slice(), this.inFlop ? 'flop' : this.inTurn ? 'turn' : 'river', [0, 0], [0, 0], 0, 0);
     if (this.inTurn && spot.riverSample && spot.riverSample > 0 && spot.riverSample < 52 - 4 - 4) this.sampleK = spot.riverSample;
+    if (this.inFlop && spot.turnSample && spot.turnSample > 0 && spot.turnSample < 52 - 3 - 4) this.sampleK = spot.turnSample;
   }
 
-  private makePlayers(range: ArrayLike<number>, board: number[], maxC: number, keep: number[]): Players {
+  private makePlayers(range: ArrayLike<number>, board: number[], maxC: number, keep: number[], stratified = false): Players {
     const cand: { k: number; w: number }[] = [];
     const blocked = (k: number) => board.includes(COMBO_C1[k]) || board.includes(COMBO_C2[k]);
     let mx = 0;
@@ -142,7 +173,7 @@ export class PostflopSolver {
     for (const k of keep) if (!blocked(k) && !cand.some(c => c.k === k)) cand.push({ k, w: Math.max(1e-4 * mx, 1e-6) });
     cand.sort((a, b) => b.w - a.w);
     let list = cand.filter(c => c.w >= mx * 0.005);
-    if (list.length > maxC) list = list.slice(0, maxC);
+    if (list.length > maxC) list = stratified ? reduceRange(list, board, maxC, keep) : list.slice(0, maxC);
     for (const k of keep) if (!list.some(c => c.k === k)) { const c = cand.find(x => x.k === k); if (c) list.push(c); }
     const n = list.length;
     const P: Players = {
@@ -188,21 +219,35 @@ export class PostflopSolver {
     return { k: 2, fold: -1, board, u: [[w[0], l[0], t[0]], [l[1], w[1], t[1]]] };
   }
 
-  private endStreet(board: number[], street: 'turn' | 'river', x: number[]): Node {
+  /** Is an all-in offered here? (always, except deep on the flop / turn of a flop solve) */
+  private allinOk(street: Street, behind: number, pot: number): boolean {
+    if (!this.inFlop) return true;
+    return behind <= pot * (street === 'flop' ? FLOP_ALLIN_POTS : TURN_IN_FLOP_ALLIN_POTS);
+  }
+
+  private equityNode(board: number[], x: number[]): ENode {
+    const sd = this.showdownNode(board, x);
+    return { k: 3, board, u: sd.u };
+  }
+
+  private endStreet(board: number[], street: Street, x: number[]): Node {
     const S = this.spot;
     const rem = [S.stacks[0] - x[0], S.stacks[1] - x[1]];
+    const allIn = rem[0] <= 0 || rem[1] <= 0;
+    // flop solves: no river betting — the rest of the hand is valued by its equity over the river cards
+    if (this.inFlop && (street !== 'flop' || allIn)) return this.equityNode(board, x);
     if (street === 'river') return this.showdownNode(board, x);
     const cards: number[] = [];
     for (let c = 0; c < 52; c++) if (!board.includes(c)) cards.push(c);
-    const allIn = rem[0] <= 0 || rem[1] <= 0;
+    const next: Street = street === 'flop' ? 'turn' : 'river';
     const ch = cards.map(c => {
       const b = [...board, c];
-      return allIn ? this.showdownNode(b, x) : this.build(b, 'river', x.slice(), [0, 0], 0, 0);
+      return allIn ? this.showdownNode(b, x) : this.build(b, next, x.slice(), [0, 0], 0, 0);
     });
     return { k: 1, cards, ch, board };
   }
 
-  private build(board: number[], street: 'turn' | 'river', x: number[], bets: number[], q: 0 | 1, nRaises: number): Node {
+  private build(board: number[], street: Street, x: number[], bets: number[], q: 0 | 1, nRaises: number): Node {
     const S = this.spot;
     const o = (1 - q) as 0 | 1;
     const rem = [S.stacks[0] - x[0], S.stacks[1] - x[1]];
@@ -211,7 +256,9 @@ export class PostflopSolver {
     const acts: PFAct[] = [];
     const ch: Node[] = [];
     const add = (a: PFAct, node: Node) => { acts.push(a); ch.push(node); };
-    const st = street === 'turn' ? this.tree.turn : this.inTurn ? (this.tree.riverInTurn ?? this.tree.river) : this.tree.river;
+    const st = street === 'flop' ? this.tree.flop
+      : street === 'turn' ? (this.inFlop ? this.tree.turnInFlop : this.tree.turn)
+        : this.inTurn ? (this.tree.riverInTurn ?? this.tree.river) : this.tree.river;
     const put = (amt: number): [number[], number[]] => {
       const nx = x.slice(); nx[q] += amt;
       const nb = bets.slice(); nb[q] += amt;
@@ -231,8 +278,10 @@ export class PostflopSolver {
           const [nx, nb] = put(amt);
           add({ kind: 'bet', frac: f, chips: amt, label: `Bet ${Math.round(f * 100)}%` }, this.build(board, street, nx, nb, o, nRaises + 1));
         }
-        const [nx, nb] = put(rem[q]);
-        add({ kind: 'allin', frac: rem[q] / pot, chips: rem[q], label: 'All-in' }, this.build(board, street, nx, nb, o, nRaises + 1));
+        if (!used.length || this.allinOk(street, rem[q], pot)) {
+          const [nx, nb] = put(rem[q]);
+          add({ kind: 'allin', frac: rem[q] / pot, chips: rem[q], label: 'All-in' }, this.build(board, street, nx, nb, o, nRaises + 1));
+        }
       }
     } else {
       const fu = this.util(x[0], x[1], o);
@@ -241,21 +290,27 @@ export class PostflopSolver {
       const [cx] = put(c);
       add({ kind: 'call', frac: 0, chips: c, label: 'Call' }, this.endStreet(board, street, cx));
       if (rem[q] > toCall && rem[o] > 0 && nRaises < this.tree.maxRaises) {
+        let raised = false;
         if (nRaises === 1) {
           for (const m of st.raise) {
             const amt = Math.round(m * bets[o]) - bets[q];
             if (amt < 2 * toCall || amt >= rem[q] * NEAR_ALLIN) continue;
             const [nx, nb] = put(amt);
             add({ kind: 'raise', frac: amt / pot, chips: amt, mult: m, label: `Raise ${m}x` }, this.build(board, street, nx, nb, o, nRaises + 1));
+            raised = true;
           }
         }
-        const [nx, nb] = put(rem[q]);
-        add({ kind: 'allin', frac: rem[q] / pot, chips: rem[q], label: 'All-in' }, this.build(board, street, nx, nb, o, nRaises + 1));
+        if (!raised || this.allinOk(street, rem[q] - toCall, pot + toCall)) {
+          const [nx, nb] = put(rem[q]);
+          add({ kind: 'allin', frac: rem[q] / pot, chips: rem[q], label: 'All-in' }, this.build(board, street, nx, nb, o, nRaises + 1));
+        }
       }
     }
     const n = this.pl[q].n;
     this.nodeCount++;
-    return { k: 0, p: q, acts, ch, reg: new Float64Array(acts.length * n), ss: new Float64Array(acts.length * n), sig: new Float64Array(acts.length * n), board, pot, toCall: Math.max(0, toCall) };
+    // flop solves have thousands of turn nodes: single precision keeps memory down
+    const A = this.inFlop ? Float32Array : Float64Array;
+    return { k: 0, p: q, acts, ch, reg: new A(acts.length * n), ss: new A(acts.length * n), sig: new A(acts.length * n), board, pot, toCall: Math.max(0, toCall) };
   }
 
   // ---------------- boards ----------------
@@ -354,6 +409,119 @@ export class PostflopSolver {
     return v;
   }
 
+  // ---------------- equity showdowns (flop solves) ----------------
+  /** conf[i * n1 + o] = 1 when OOP combo i and IP combo o share a card */
+  private readonly conf: Uint8Array;
+  private conflicts(): Uint8Array {
+    const [a, b] = this.pl;
+    const m = new Uint8Array(a.n * b.n);
+    for (let i = 0; i < a.n; i++) {
+      const x1 = a.c1[i], x2 = a.c2[i], row = i * b.n;
+      for (let o = 0; o < b.n; o++) {
+        const y1 = b.c1[o], y2 = b.c2[o];
+        if (x1 === y1 || x1 === y2 || x2 === y1 || x2 === y2) m[row + o] = 1;
+      }
+    }
+    return m;
+  }
+  private eqMemo = new Map<string, Float32Array>();
+  /** time spent building equity matrices (ms, for benchmarks) */
+  eqMs = 0;
+  /**
+   * E[i * n1 + o] = OOP combo i's share of the pot against IP combo o (ties count half), averaged over
+   * every runout of the remaining cards; 0 when the two combos conflict or one is blocked by the board.
+   */
+  private eqMatrix(board: number[]): Float32Array {
+    const key = board.slice().sort((a, b) => a - b).join(',');
+    let E = this.eqMemo.get(key);
+    if (E) return E;
+    if (this.inFlop) { this.buildFlopEquities(); E = this.eqMemo.get(key); if (E) return E; }
+    const t0 = Date.now();
+    const [P0, P1] = this.pl, n1 = P1.n, conf = this.conf;
+    E = new Float32Array(P0.n * n1);
+    let nR = 0;
+    for (let r = 0; r < 52; r++) {
+      if (board.includes(r)) continue;
+      nR++;
+      this.addShowdown(E, null, this.boardInfo([...board, r]), conf);
+    }
+    const inv = 1 / (nR - 4);
+    for (let k = 0; k < E.length; k++) E[k] *= inv;
+    this.eqMemo.set(key, E);
+    this.eqMs += Date.now() - t0;
+    return E;
+  }
+
+  /** E (and E2) += OOP's share of the pot against each IP combo on one 5-card board. */
+  private addShowdown(E: Float32Array, E2: Float32Array | null, bi: BoardInfo, conf: Uint8Array) {
+    const rk0 = bi.rank[0], rk1 = bi.rank[1], n0 = rk0.length, n1 = rk1.length;
+    for (let i = 0; i < n0; i++) {
+      const a = rk0[i];
+      if (a < 0) continue;
+      const row = i * n1;
+      for (let o = 0; o < n1; o++) {
+        const b = rk1[o];
+        if (b < 0 || conf[row + o]) continue;
+        const x = a > b ? 1 : a === b ? 0.5 : 0;
+        if (x) { E[row + o] += x; if (E2) E2[row + o] += x; }
+      }
+    }
+  }
+
+  /** Flop solve: equity matrices of every turn board and of the flop, each 5-card runout compared once. */
+  private buildFlopEquities() {
+    const t0 = Date.now();
+    const board = this.spot.board;
+    const [P0, P1] = this.pl, size = P0.n * P1.n, conf = this.conf;
+    const cards: number[] = [];
+    for (let c = 0; c < 52; c++) if (!board.includes(c)) cards.push(c);
+    const Et = new Map<number, Float32Array>();
+    for (const t of cards) Et.set(t, new Float32Array(size));
+    for (let a = 0; a < cards.length; a++) for (let b = a + 1; b < cards.length; b++) {
+      const t = cards[a], r = cards[b];
+      const bi = this.boardInfo([...board, t, r]);
+      this.addShowdown(Et.get(t)!, Et.get(r)!, bi, conf);
+      this.boards.delete([...board, t, r].sort((x, y) => x - y).join(',')); // not needed again
+    }
+    const Ef = new Float32Array(size);
+    const invR = 1 / (cards.length - 1 - 4), invT = 1 / (cards.length - 4);
+    for (const t of cards) {
+      const E = Et.get(t)!;
+      for (let k = 0; k < size; k++) { Ef[k] += E[k] * invR; E[k] *= invR; }
+      this.eqMemo.set([...board, t].sort((x, y) => x - y).join(','), E);
+    }
+    for (let k = 0; k < size; k++) Ef[k] *= invT;
+    this.eqMemo.set(board.slice().sort((x, y) => x - y).join(','), Ef);
+    this.eqMs += Date.now() - t0;
+  }
+
+  /** Values of p's combos at an equity showdown (chip-linear in the share of the pot won). */
+  private equityValue(p: 0 | 1, ro: Float64Array, node: ENode): Float64Array {
+    const E = this.eqMatrix(node.board);
+    const me = this.pl[p], n0 = this.pl[0].n, n1 = this.pl[1].n;
+    const [uW, uL] = node.u[p];
+    const c = this.compat(p, ro, node.board, undefined, this.alloc(me.n));
+    if (p === 0) {
+      for (let i = 0; i < n0; i++) {
+        if (!c[i]) continue;
+        let s = 0;
+        const row = i * n1;
+        for (let o = 0; o < n1; o++) { const r = ro[o]; if (r) s += E[row + o] * r; }
+        c[i] = uL * c[i] + (uW - uL) * s;
+      }
+      return c;
+    }
+    const s = this.scr('eqs', n1);
+    for (let i = 0; i < n0; i++) {
+      const r = ro[i];
+      if (!r) continue;
+      const row = i * n1;
+      for (let o = 0; o < n1; o++) s[o] += E[row + o] * r;
+    }
+    for (let o = 0; o < n1; o++) if (c[o]) c[o] = uL * c[o] + (uW - uL) * (c[o] - s[o]);
+    return c;
+  }
+
   private strategy(node: DNode, avg: boolean): Float64Array[] {
     const n = this.pl[node.p].n, nA = node.acts.length;
     const src = avg ? node.ss : node.reg;
@@ -367,7 +535,7 @@ export class PostflopSolver {
   }
 
   /** Current regret-matching strategy into node.sig (flat [a*n+i]). */
-  private currentSig(node: DNode): Float64Array {
+  private currentSig(node: DNode): Arr {
     const n = this.pl[node.p].n, nA = node.acts.length, reg = node.reg, sig = node.sig;
     for (let i = 0; i < n; i++) {
       let s = 0;
@@ -380,7 +548,7 @@ export class PostflopSolver {
 
   /** Evaluation aid: keep turn nodes at their average strategy and re-solve only the river subtrees. */
   private freezeTurn = false;
-  private avgFlat(node: DNode): Float64Array {
+  private avgFlat(node: DNode): Arr {
     const n = this.pl[node.p].n, nA = node.acts.length, src = node.ss, out = node.sig;
     for (let i = 0; i < n; i++) {
       let s = 0;
@@ -396,7 +564,7 @@ export class PostflopSolver {
   turnExploitability(iters = 150): number {
     if (!this.inTurn) return this.exploitability();
     const reset = (node: Node) => {
-      if (node.k === 2) return;
+      if (node.k === 2 || node.k === 3) return;
       if (node.k === 0 && node.board.length === 5) { node.reg.fill(0); node.ss.fill(0); }
       for (const c of node.ch) reset(c);
     };
@@ -442,6 +610,7 @@ export class PostflopSolver {
 
   private cfr(node: Node, p: 0 | 1, rs: Float64Array, ro: Float64Array): Float64Array {
     const me = this.pl[p];
+    if (node.k === 3) return this.equityValue(p, ro, node);
     if (node.k === 2) {
       if (node.fold >= 0) {
         const c = this.compat(p, ro, node.board, (node.valid ?? (node.valid = this.validFor(node.board)))[p], this.alloc(me.n));
@@ -530,9 +699,12 @@ export class PostflopSolver {
     return v;
   }
 
-  /** Value of the tree for p under average strategies (or best response if br). */
-  private evalTree(node: Node, p: 0 | 1, ro: Float64Array, br = false, brTurnOnly = false): Float64Array {
+  /** chance cards evaluated in evalTree (null = all); flop exploitability uses a fixed subset */
+  private evalCards: Set<number> | null = null;
+  /** Value of the tree for p under average strategies (or best response if br). brLen: BR only at boards of that length. */
+  private evalTree(node: Node, p: 0 | 1, ro: Float64Array, br = false, brLen = 0): Float64Array {
     const me = this.pl[p];
+    if (node.k === 3) return this.equityValue(p, ro, node);
     if (node.k === 2) {
       if (node.fold >= 0) {
         const c = this.compat(p, ro, node.board);
@@ -543,10 +715,15 @@ export class PostflopSolver {
     }
     if (node.k === 1) {
       const v = new Float64Array(me.n);
-      const wgt = 1 / (52 - node.board.length - 4);
-      for (let ci = 0; ci < node.cards.length; ci++) {
+      const sub = this.evalCards;
+      const nC = node.cards.length;
+      let K = nC;
+      if (sub) { K = 0; for (const c of node.cards) if (sub.has(c)) K++; }
+      const wgt = (1 / (52 - node.board.length - 4)) * (nC / Math.max(1, K));
+      for (let ci = 0; ci < nC; ci++) {
         const card = node.cards[ci];
-        const vc = this.evalTree(node.ch[ci], p, this.maskCard(ro, (1 - p) as 0 | 1, card), br, brTurnOnly);
+        if (sub && K < nC && !sub.has(card)) continue;
+        const vc = this.evalTree(node.ch[ci], p, this.maskCard(ro, (1 - p) as 0 | 1, card), br, brLen);
         for (let i = 0; i < me.n; i++) v[i] += vc[i] * wgt;
         for (const i of me.withCard[card]) v[i] -= vc[i] * wgt;
       }
@@ -555,10 +732,10 @@ export class PostflopSolver {
     const sig = this.strategy(node, true);
     const nA = node.acts.length;
     if (node.p === p) {
-      const useBr = br && (!brTurnOnly || node.board.length === 4);
+      const useBr = br && (!brLen || node.board.length === brLen);
       const v = new Float64Array(me.n).fill(useBr ? -Infinity : 0);
       for (let a = 0; a < nA; a++) {
-        const x = this.evalTree(node.ch[a], p, ro, br, brTurnOnly);
+        const x = this.evalTree(node.ch[a], p, ro, br, brLen);
         for (let i = 0; i < me.n; i++) v[i] = useBr ? Math.max(v[i], x[i]) : v[i] + sig[a][i] * x[i];
       }
       return v;
@@ -567,8 +744,10 @@ export class PostflopSolver {
     const on = this.pl[node.p].n;
     for (let a = 0; a < nA; a++) {
       const r = new Float64Array(on);
-      for (let i = 0; i < on; i++) r[i] = ro[i] * sig[a][i];
-      const x = this.evalTree(node.ch[a], p, r, br, brTurnOnly);
+      let any = false;
+      for (let i = 0; i < on; i++) { const x = ro[i] * sig[a][i]; r[i] = x; if (x) any = true; }
+      if (!any) continue;
+      const x = this.evalTree(node.ch[a], p, r, br, brLen);
       for (let i = 0; i < me.n; i++) v[i] += x[i];
     }
     return v;
@@ -645,23 +824,32 @@ export class PostflopSolver {
    * turnOnly: best responses only at turn decisions, river play kept at the average strategy —
    * a cheap convergence measure for turn solves whose river is re-solved once the card is dealt.
    */
-  exploitability(opts: { turnOnly?: boolean } = {}): number {
-    const turnOnly = !!opts.turnOnly && this.inTurn;
-    let tot = 0;
-    for (const p of [0, 1] as const) {
-      const ro = this.rootReach((1 - p) as 0 | 1);
-      const br = this.evalTree(this.root, p, ro, true, turnOnly);
-      const av = this.evalTree(this.root, p, ro, false);
-      const w = this.pl[p].w, c = this.compat(p, ro, this.spot.board);
-      let num = 0, den = 0;
-      for (let i = 0; i < w.length; i++) { num += w[i] * (br[i] - av[i]); den += w[i] * c[i]; }
-      tot += den > 0 ? num / den : 0;
+  exploitability(opts: { turnOnly?: boolean; flopOnly?: boolean; turnCards?: number } = {}): number {
+    const brLen = opts.turnOnly && this.inTurn ? 4 : opts.flopOnly && this.inFlop ? 3 : 0;
+    // flop solves: estimate on a fixed, evenly spread subset of turn cards (all 49 is slow)
+    if (this.inFlop && opts.turnCards && opts.turnCards < 49) {
+      const cards: number[] = [];
+      for (let c = 0; c < 52; c++) if (!this.spot.board.includes(c)) cards.push(c);
+      const step = cards.length / opts.turnCards;
+      this.evalCards = new Set(Array.from({ length: opts.turnCards }, (_, i) => cards[Math.floor(i * step + step / 2)]));
     }
+    let tot = 0;
+    try {
+      for (const p of [0, 1] as const) {
+        const ro = this.rootReach((1 - p) as 0 | 1);
+        const br = this.evalTree(this.root, p, ro, true, brLen);
+        const av = this.evalTree(this.root, p, ro, false);
+        const w = this.pl[p].w, c = this.compat(p, ro, this.spot.board);
+        let num = 0, den = 0;
+        for (let i = 0; i < w.length; i++) { num += w[i] * (br[i] - av[i]); den += w[i] * c[i]; }
+        tot += den > 0 ? num / den : 0;
+      }
+    } finally { this.evalCards = null; }
     return tot / 2;
   }
 
   /** Exploitability as a share of the pot at the root. */
-  exploitabilityPot(opts: { turnOnly?: boolean } = {}): number {
+  exploitabilityPot(opts: { turnOnly?: boolean; flopOnly?: boolean; turnCards?: number } = {}): number {
     const S = this.spot;
     const potU = S.chipEV ? S.pot / (S.bb ?? 1) : null;
     const ex = this.exploitability(opts);
@@ -726,6 +914,57 @@ export class PostflopSolver {
     }
     return node.k === 1;
   }
+}
+
+/**
+ * Shrink a range to about `maxC` combos without biasing it: every hand class keeps a share of its combos
+ * proportional to its weight (spread over the suit patterns that matter on this board), and the kept combos
+ * carry the weight of the dropped ones so each class keeps its total weight.
+ */
+export function reduceRange(list: { k: number; w: number }[], board: number[], maxC: number, keep: number[]): { k: number; w: number }[] {
+  const byClass = new Map<number, { k: number; w: number }[]>();
+  let tot = 0;
+  for (const c of list) {
+    const cl = COMBO_CLASS[c.k];
+    let a = byClass.get(cl);
+    if (!a) { a = []; byClass.set(cl, a); }
+    a.push(c); tot += c.w;
+  }
+  const bs = [0, 0, 0, 0];
+  for (const c of board) bs[c & 3]++;
+  // suit pattern of a combo relative to the board (flush potential), used to spread the kept combos
+  const sig = (k: number) => {
+    const a = COMBO_C1[k] & 3, b = COMBO_C2[k] & 3;
+    return a === b ? 10 + bs[a] : Math.max(bs[a], bs[b]) * 4 + Math.min(bs[a], bs[b]);
+  };
+  const out: { k: number; w: number }[] = [];
+  const keepSet = new Set(keep);
+  for (const [cl, combos] of byClass) {
+    const W = combos.reduce((s, c) => s + c.w, 0);
+    let n = Math.max(1, Math.round((maxC * W) / tot));
+    if (n >= combos.length) { out.push(...combos); continue; }
+    // interleave suit patterns (flush potential), then the exact suits inside each pattern, so the kept
+    // combos are spread evenly over the suits; heaviest first inside a bucket; real hands always kept
+    // (each class starts at a different suit pattern so no suit is favoured across the range)
+    const bySig = spread(combos, c => sig(c.k), cl, g => spread(g, c => (COMBO_C1[c.k] & 3) * 4 + (COMBO_C2[c.k] & 3), cl * 5));
+    const picked: { k: number; w: number }[] = combos.filter(c => keepSet.has(c.k));
+    for (const c of bySig) { if (picked.length >= n) break; if (!picked.includes(c)) picked.push(c); }
+    const kw = picked.reduce((s, c) => s + c.w, 0);
+    for (const c of picked) out.push({ k: c.k, w: (c.w * W) / kw });
+  }
+  return out;
+}
+
+/** Round-robin over the groups of `xs` (by `key`, starting at group `rot`), each group ordered by `inner`. */
+function spread<T>(xs: T[], key: (x: T) => number, rot = 0, inner: (g: T[]) => T[] = g => g): T[] {
+  const groups = new Map<number, T[]>();
+  for (const x of xs) { const k = key(x); if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(x); }
+  const sorted = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0] - b[0]).map(([, g]) => inner(g));
+  const r = rot % sorted.length;
+  const gl = [...sorted.slice(r), ...sorted.slice(0, r)];
+  const out: T[] = [];
+  for (let i = 0; out.length < xs.length; i++) for (const g of gl) if (i < g.length) out.push(g[i]);
+  return out;
 }
 
 /** Fixed small turn solve used to estimate this device's speed (ms; lower is faster). */
