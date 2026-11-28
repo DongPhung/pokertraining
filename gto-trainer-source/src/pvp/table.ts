@@ -64,6 +64,8 @@ export interface PublicSeat {
   /** Only your own cards, or cards shown at showdown. */
   cards?: Card[];
   position?: string;
+  /** latest action on the current street (or fold / all-in from earlier streets) */
+  act?: { kind: 'check' | 'call' | 'bet' | 'raise' | 'allin' | 'fold'; to: number; latest: boolean };
   hud: HudStats;
 }
 
@@ -159,6 +161,22 @@ export interface TableSnapshot {
   summaries: Record<string, HandSummary[]>;
   /** the current or last hand, rebuilt by replaying its actions on the same deck */
   hand: { stacks: number[]; button: number; deck: Card[]; actions: { type: string; to?: number }[] } | null;
+}
+
+/** A seat's latest action on the current street (null if none / only blind posts). */
+function lastActionOf(h: Hand, seat: number): PublicSeat['act'] | null {
+  let latest = -1;
+  for (let i = h.log.length - 1; i >= 0; i--) if (!h.log[i].type.startsWith('post')) { latest = i; break; }
+  for (let i = h.log.length - 1; i >= 0; i--) {
+    const a = h.log[i];
+    if (a.seat !== seat) continue;
+    if (a.type === 'fold') return { kind: 'fold', to: 0, latest: i === latest };
+    if (a.street !== h.street && !h.finished) return h.allIn[seat] ? { kind: 'allin', to: 0, latest: false } : null;
+    if (a.type.startsWith('post')) return null;
+    if (a.allIn && a.type !== 'check') return { kind: 'allin', to: a.to, latest: i === latest };
+    return { kind: a.type as 'check' | 'call' | 'bet' | 'raise', to: a.to, latest: i === latest };
+  }
+  return null;
 }
 
 export class PvpTable {
@@ -323,6 +341,17 @@ export class PvpTable {
     return true;
   }
 
+  /** Move to an empty seat while not dealt into the current hand. */
+  moveSeat(id: string, seat: number): boolean {
+    const p = this.player(id);
+    if (!p || p.leaving || this.inHand(p) || seat < 0 || seat >= PVP_SEATS || this.seats[seat] !== null) return false;
+    this.seats[p.seat] = null;
+    p.seat = seat;
+    this.seats[seat] = p;
+    this.touch();
+    return true;
+  }
+
   setAutoTopup(id: string, on: boolean, now = this.now): void {
     const p = this.player(id);
     if (!p) return;
@@ -413,6 +442,7 @@ export class PvpTable {
         hud: { ...p.hud },
       };
       if (hi >= 0 && this.phase !== 'waiting') ps.position = pos[hi];
+      if (dealt && h) { const a = lastActionOf(h, hi); if (a) ps.act = a; }
       if (dealt && h && p.id === id) ps.cards = h.hole[hi].slice();
       return ps;
     });

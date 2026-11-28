@@ -348,3 +348,30 @@ describe('PvP summaries cap', () => {
     expect(s[s.length - 1].handId).toBeGreaterThan(s[0].handId);
   });
 });
+
+describe('PvP seat moves and action labels', () => {
+  it('moves to an empty seat only when not in the hand', () => {
+    const t = table(3);
+    expect(t.moveSeat('p1', 6)).toBe(true);
+    expect(t.seats[6]!.id).toBe('p1');
+    expect(t.seats[1]).toBeNull();
+    expect(t.moveSeat('p1', 0)).toBe(false); // taken
+    t.start('p0', T0);
+    expect(t.moveSeat('p2', 5)).toBe(false); // dealt in
+  });
+
+  it('shows each seat\'s latest action on the street', () => {
+    const t = table(3);
+    t.start('p0', T0);
+    const a = actorId(t);
+    t.act(a, t.handId, { type: 'raise', to: 300 }, T0);
+    const v = t.viewFor('p0');
+    const seat = t.player(a)!.seat;
+    expect(v.seats[seat]!.act).toEqual({ kind: 'raise', to: 300, latest: true });
+    const b = actorId(t);
+    t.act(b, t.handId, { type: 'fold' }, T0);
+    const v2 = t.viewFor('p0');
+    expect(v2.seats[seat]!.act!.latest).toBe(false);
+    expect(v2.seats[t.player(b)!.seat]!.act!.kind).toBe('fold');
+  });
+});

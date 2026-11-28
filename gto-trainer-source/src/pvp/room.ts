@@ -182,6 +182,7 @@ export class Room {
       }
       case 'topup': if (!t.topup(pid, now)) this.err(connId, 'cannotTopup'); break;
       case 'autoTopup': t.setAutoTopup(pid, m.on, now); break;
+      case 'seat': if (!t.moveSeat(pid, m.seat)) this.err(connId, 'cannotMove'); break;
       case 'sitOut': t.sitOut(pid); break;
       case 'sitIn': t.sitIn(pid, now); break;
       case 'leave':

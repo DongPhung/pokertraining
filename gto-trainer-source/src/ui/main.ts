@@ -1,4 +1,6 @@
 import './style.css';
+import { cardHTML, fmtChips, amountHTML as sharedAmountHTML, posTokenHTML } from './shared';
+import { initPvp, pvpMainHTML, pvpSideHTML, pvpClick, pvpKey, pvpAfterRender, pvpBadge, pvpLinkCode } from './pvp';
 import { type Card, rankOf, suitOf, RANKS, SUIT_SYMBOLS, makeRng } from '../engine/cards';
 import { Hand, STREET_NAMES, type Action } from '../engine/game';
 import { CATEGORY_NAMES_VI, categoryOf } from '../engine/evaluator';
@@ -19,7 +21,7 @@ import {
   loadCashSession, saveCashSession, loadCashConfig, saveCashConfig, loadSettings, saveSettings, type Settings, type CashConfig, type HandRecord, type StatsByCat, type StoredFeedback, type DrillConfig,
 } from '../trainer/records';
 
-type Mode = 'tour' | 'cash' | 'drill' | 'review';
+type Mode = 'tour' | 'cash' | 'drill' | 'review' | 'pvp';
 type DrillKind = 'pf-open' | 'pf-call' | 'pre-open' | 'pre-vsraise' | 'cash-rfi' | 'cash-vsopen' | 'cash-vs3bet' | 'cash-bvb';
 
 const BOT_NAMES = ['Akira', 'Mei', 'Sora', 'Ren', 'Yuki'];
@@ -85,13 +87,7 @@ const $ = <T extends HTMLElement = HTMLElement>(sel: string) => app.querySelecto
 
 // ---------------- helpers ----------------
 function bbFmt(chips: number, bb = S.viewBB ?? S.hand?.bb ?? 2000): string {
-  if (S.set.unit === 'chips') {
-    const c = Math.round(chips);
-    return c >= 100000 ? (c / 1000).toFixed(0) + 'K' : c >= 10000 ? (c / 1000).toFixed(1).replace(/\.0$/, '') + 'K' : c.toLocaleString('vi-VN');
-  }
-  const v = chips / bb;
-  const s = v >= 100 ? v.toFixed(0) : v.toFixed(1);
-  return s.replace(/\.0$/, '') + 'bb';
+  return fmtChips(chips, bb, S.set.unit);
 }
 function money(x: number) { return '$' + x.toFixed(2); }
 /** Cards dealt for the first time in this hand get a short deal-in animation. */
@@ -101,11 +97,6 @@ function dealCls(c: Card): string {
   if (S.seenCards.has(k)) return '';
   S.seenCards.add(k);
   return 'deal';
-}
-function cardHTML(c: Card | null, extra = ''): string {
-  if (c === null) return `<div class="card back ${extra}"></div>`;
-  const s = suitOf(c);
-  return `<div class="card ${'cdhs'[s]} ${extra}"><span class="r">${RANKS[rankOf(c)].replace('T', '10')}</span><span class="s">${SUIT_SYMBOLS[s]}</span></div>`;
 }
 const payoutsNow = () => PAYOUTS;
 const isPlay = () => S.mode === 'tour' || S.mode === 'cash';
@@ -139,10 +130,7 @@ function lastAction(h: Hand, seat: number): SeatAction | null {
 
 /** Position token colour class (BTN is marked by the dealer chip instead). */
 function posToken(name: string): string {
-  if (name === 'BTN') return '';
-  const label = name === 'BTN/SB' ? 'SB' : name;
-  const cls = S.set.posColor ? `p-${label.toLowerCase()}` : 'p-plain';
-  return `<span class="ptok ${cls}">${label}</span>`;
+  return posTokenHTML(name, S.set.posColor);
 }
 
 /** Where each seat's bet chip sits on the felt (between the seat and the pot, clear of cards and labels). */
@@ -153,9 +141,7 @@ const DEALER_POS = [{ x: 70, y: 78 }, { x: 26, y: 55 }, { x: 31, y: 24 }, { x: 6
 
 /** Amount with a smaller unit: "14" + "bb". */
 function amountHTML(chips: number): string {
-  const t = bbFmt(chips);
-  const m = t.match(/^(.*?)(bb|K)?$/)!;
-  return `${m[1]}${m[2] ? `<small>${m[2]}</small>` : ''}`;
+  return sharedAmountHTML(chips, S.viewBB ?? S.hand?.bb ?? 2000, S.set.unit);
 }
 
 // ---------------- tournament flow ----------------
@@ -422,6 +408,7 @@ function enterCash() {
   render();
 }
 function enterDrill() { leavePlay(); newDrill(); }
+function enterPvp() { leavePlay(); S.mode = 'pvp'; S.modal = null; render(); }
 function enterReview() { leavePlay(); S.mode = 'review'; S.modal = null; S.histList = loadHistory(); render(); }
 
 // ---------------- cash game ----------------
@@ -672,7 +659,10 @@ function render() {
   S.viewBB = reviewRec ? reviewRec.bb : null;
   const h = S.hand;
   let main = '', side = '';
-  if (S.mode === 'review') {
+  if (S.mode === 'pvp') {
+    main = pvpMainHTML();
+    side = pvpSideHTML();
+  } else if (S.mode === 'review') {
     main = reviewMainHTML(reviewRec);
     side = reviewSideHTML(reviewRec);
   } else {
@@ -693,6 +683,7 @@ function render() {
           <button data-act="mode-cash" class="${S.mode === 'cash' ? 'on' : ''}">Cash</button>
           <button data-act="mode-drill" class="${S.mode === 'drill' ? 'on' : ''}">Luyện</button>
           <button data-act="mode-review" class="${S.mode === 'review' ? 'on' : ''}">Xem lại</button>
+          <button data-act="mode-pvp" class="${S.mode === 'pvp' ? 'on' : ''}">Bạn bè${pvpBadge() && S.mode !== 'pvp' ? '<i class="tab-dot"></i>' : ''}</button>
         </div>
         <button class="icon-btn" data-act="settings" aria-label="Cài đặt" title="Cài đặt">⚙</button>
       </div>
@@ -708,6 +699,7 @@ function render() {
   const log = $('.log'); if (log) log.scrollTop = log.scrollHeight;
   const slider = $<HTMLInputElement>('#raise-slider');
   if (slider) slider.addEventListener('input', () => { S.raiseTo = Number(slider.value); updateRaiseLabels(); });
+  if (S.mode === 'pvp') pvpAfterRender(app);
 }
 
 interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
@@ -1132,7 +1124,7 @@ function syncDock() {
   const h = dock && window.matchMedia('(max-width: 959px)').matches ? dock.getBoundingClientRect().height : 0;
   document.documentElement.style.setProperty('--dock-h', `${Math.ceil(h)}px`);
 }
-window.addEventListener('resize', () => { if (S.waitingHero) render(); else syncDock(); });
+window.addEventListener('resize', () => { if (S.waitingHero || S.mode === 'pvp') render(); else syncDock(); });
 
 // ---------------- review & stats ----------------
 function handCardsText(cards: number[]): string {
@@ -1242,6 +1234,7 @@ function positionNamesFor(r: HandRecord): string[] {
 app.addEventListener('click', e => {
   const el = (e.target as HTMLElement).closest('[data-act],[data-size],[data-opt],[data-stop]') as HTMLElement | null;
   if (!el || el.dataset.stop) return;
+  if (S.mode === 'pvp' && pvpClick(el, app)) return;
   if (el.dataset.opt !== undefined && S.advice) {
     const opts = [...S.advice.options].sort((x, y) => (x.key === 'fold' ? -1 : y.key === 'fold' ? 1 : 0));
     const o = opts[Number(el.dataset.opt)];
@@ -1263,6 +1256,7 @@ app.addEventListener('click', e => {
     case 'mode-tour': if (S.modal && S.mode === 'tour') newTournament(); else enterTour(); break;
     case 'mode-drill': enterDrill(); break;
     case 'mode-review': enterReview(); break;
+    case 'mode-pvp': enterPvp(); break;
     case 'mode-cash': enterCash(); break;
     case 'cash-start': saveCashConfig(S.cashCfg); startCash(); break;
     case 'cash-resume': S.cashSetup = false; if (!resumePlay('cash')) nextHand(); break;
@@ -1330,6 +1324,7 @@ app.addEventListener('change', e => {
 });
 
 document.addEventListener('keydown', e => {
+  if (S.mode === 'pvp') { pvpKey(e); return; }
   if (S.mode === 'review' && S.reviewId !== null) {
     if (e.key === 'ArrowRight') { S.reviewStep++; render(); }
     else if (e.key === 'ArrowLeft') { S.reviewStep = Math.max(0, S.reviewStep - 1); render(); }
@@ -1353,4 +1348,10 @@ function applyTree() {
 }
 applyTree();
 
+initPvp({
+  render: () => render(),
+  settings: () => ({ unit: S.set.unit, posColor: S.set.posColor, vibrate: S.set.vibrate, actionFx: S.set.actionFx }),
+  isActive: () => S.mode === 'pvp',
+});
 newTournament();
+if (pvpLinkCode()) enterPvp(); // opened from an invite link (?room=CODE)

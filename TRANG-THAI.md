@@ -68,7 +68,16 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - Test mới: `tests/pvpRoom.test.ts` (15), `tests/pvpServer.test.ts` (2, server Node thật + bot 40 ván), snapshot và giới hạn lịch sử trong `tests/pvpTable.test.ts`. Tổng 87 test pass.
   - Lưu ý: máy chỉ có 2 CPU thì test server chạy song song có thể làm test thời gian cũ `gto.test.ts` (ngưỡng 5 giây) chậm theo; chạy riêng vẫn pass.
   - Chưa deploy: cần tài khoản của user (Cloudflare: `npx wrangler login` rồi `npm run deploy` trong `server/cf`; hoặc Render/Koyeb theo README).
-- Tiếp theo: P3 — sảnh, phòng chờ và bàn 8 ghế trên client.
+  - Đã deploy: https://poker-pvp.dolphung0708.workers.dev (Cloudflare Workers Builds, production branch `pvp`, root `gto-trainer-source/server/cf`; mỗi lần push lên `pvp` tự deploy lại).
+- **P3 xong 28/11/2026** — tab **Bạn bè** trong app:
+  - `src/ui/shared.ts`: hàm vẽ dùng chung PvE/PvP (lá bài, số chip, amount, token vị trí; thêm màu LJ, UTG1). `main.ts` dùng lại các hàm này, hành vi PvE không đổi.
+  - `src/net/client.ts` — `PvpClient`: tạo phòng, WebSocket, gửi token để nối lại đúng ghế (sessionStorage theo mã phòng), tự nối lại (0,4–8 giây, bỏ cuộc sau 125 giây), coi kết nối chết khi 25 giây không có tin, nối lại ngay khi app hiện lại / có mạng, đồng bộ giờ server qua ping, lịch sử phòng trong sessionStorage (xoá khi rời / bị kick / phòng đóng). Server mặc định là bản Cloudflare, đổi bằng `?server=`.
+  - `src/ui/pvp.ts`: sảnh (tên lưu trên máy, Tạo phòng / Nhập mã, link `?room=` mở thẳng tab), popup phòng đầy / không có phòng / bị mời ra / mở ở tab khác / mất kết nối, phòng chờ (ghế trống "+ Ngồi đây" để đổi ghế, mã phòng giữa bàn, chủ phòng bấm Bắt đầu), bàn 8 ghế (bạn luôn ở dưới; toạ độ riêng cho màn dọc, ngang và máy tính; chip và nút D đặt tay trên màn dọc), thanh đếm 30 giây dưới ghế đang tới lượt và trong dock, nhãn hành động, kết quả cuối ván, thanh hành động + bảng size (preflop 2.5/3/4bb hoặc 2.5x/3x, postflop ⅓ ½ ¾ Pot, All-in), top-up, ngồi ngoài / vào lại, emoji, rung khi tới lượt, chấm vàng trên tab Bạn bè khi tới lượt mà đang ở tab khác, bảng người chơi (stack, lời/lỗ, số lần mua, HUD, Mời ra), tạm dừng / tiếp tục, rời phòng có xác nhận, lịch sử phòng dạng danh sách ngắn (phát lại để P4).
+  - Server: thêm `moveSeat` (tin `seat`) và nhãn hành động gần nhất của mỗi ghế trong view (`act`).
+  - Kiểm thử bằng Chrome headless (Playwright): 8 người trên màn 360px, màn ngang 800×360, máy tính 1280×820, người thứ 9 bị từ chối, rớt mạng rồi nối lại đúng ghế, showdown, kick, chấm báo trên tab.
+  - `tests/gto.test.ts`: test ICM 6-max được nâng giới hạn tổng lên 15 giây (điều kiện "giải dưới 5 giây" giữ nguyên) vì nó giải hai lần và hay quá 5 giây khi chạy song song với test server. Tổng 89 test pass.
+  - `gto-trainer.html` và `gto-trainer-pwa/` đã build lại có tab Bạn bè (cả hai dùng server Cloudflare).
+- Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.

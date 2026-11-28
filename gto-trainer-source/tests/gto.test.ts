@@ -78,5 +78,5 @@ describe('push/fold solver', () => {
     expect(icmCall).toBeLessThan(chipCall);
     expect(s.push[0][idx('AA')]).toBeGreaterThan(0.95);
     expect(s.push[0][idx('72o')]).toBeLessThan(0.05);
-  });
+  }, 15_000); // the solve itself must stay < 5 s (checked above); the test also runs a second solve
 });

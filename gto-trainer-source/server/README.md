@@ -58,6 +58,17 @@ Hoặc không cần dòng lệnh — nối GitHub ngay trên trang Cloudflare (W
 
 Durable Object lưu trạng thái phòng vào storage riêng của nó sau mỗi sự kiện (vì object có thể ngủ giữa hai tin nhắn) và xoá sạch bằng `deleteAll()` khi phòng đóng.
 
+## Thử app với server trên máy
+
+App mặc định dùng server Cloudflare (`https://poker-pvp.dolphung0708.workers.dev`). Muốn dùng server khác, thêm `?server=` vào địa chỉ (nhớ cho cả tab):
+
+```bash
+npm run build && npm run server
+# mở http://localhost:8787/?server=http://localhost:8787 rồi vào tab "Bạn bè"
+```
+
+Link mời bạn bè có dạng `…/?room=ABC123` (thêm `&server=…` nếu không dùng server mặc định). Thêm `&debug=1` để test tự động truy cập client qua `window.__pvp`.
+
 ## Kiểm tra bằng bot
 
 ```bash

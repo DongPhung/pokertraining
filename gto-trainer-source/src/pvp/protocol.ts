@@ -24,13 +24,14 @@ export type ClientMsg =
   | { t: 'sitOut' }
   | { t: 'sitIn' }
   | { t: 'leave' }
+  | { t: 'seat'; seat: number }
   | { t: 'emoji'; e: number }
   | { t: 'host'; cmd: HostCmd; seat?: number }
   | { t: 'ping'; c: number };
 
 export type ErrorCode =
   | 'badMessage' | 'notJoined' | 'alreadyJoined' | 'badName' | 'seatTaken'
-  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'slowDown';
+  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'cannotMove' | 'slowDown';
 
 export type ServerMsg =
   | { t: 'welcome'; code: string; token: string; seat: number; resumed: boolean }
@@ -86,6 +87,8 @@ export function parseClientMsg(raw: unknown): ClientMsg | null {
     }
     case 'topup': case 'sitOut': case 'sitIn': case 'leave':
       return { t: m.t };
+    case 'seat':
+      return isSeat(m.seat) ? { t: 'seat', seat: m.seat } : null;
     case 'autoTopup':
       return typeof m.on === 'boolean' ? { t: 'autoTopup', on: m.on } : null;
     case 'emoji':
