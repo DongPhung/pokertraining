@@ -97,6 +97,15 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - `gto-trainer.html` và `gto-trainer-pwa/` đã build lại có tab Bạn bè (cả hai dùng server Cloudflare).
   - Worker Cloudflare phục vụ luôn `gto-trainer-pwa/` (`[assets]` trong `wrangler.toml`): **https://poker-pvp.dolphung0708.workers.dev** là app + server, link mời `…/?room=MÃ`. Đã thử cả hệ thống bằng `wrangler dev` + Chrome headless (3 người, nhiều ván, service worker hoạt động).
 - Sửa sau P3 (28/11/2026, user báo "hết ván không có nút ván mới"): ván mới vẫn tự chia sau 3–5 giây, nay có đếm ngược "Ván tiếp theo tự chia sau N giây" (`nextHandAt` trong view) và nút **Chia ván mới ngay** cho chủ phòng (lệnh `host: next`, `PvpTable.dealNow`). Khi bàn chờ (ít hơn 2 người sẵn sàng) màn hình ghi rõ ai đang hết chip / mất kết nối / ngồi ngoài. Server gọi `table.tick` ở mỗi tin nhận được (client ping 10 giây/lần), nên bàn không chỉ dựa vào alarm của Cloudflare. 91 test pass.
+- **Bot trong phòng bạn bè (nhánh `pvp-bots`, 28/11/2026; chưa gộp vào `pvp` nên bản đang chạy chưa có):**
+  - Quyết định của user: sức mạnh bot theo đề xuất (đường nhanh của bot PvE, miễn phí, không solver), không hiện kiểu bot, bot nhường ghế cho người vào sau, chỉ chủ phòng thêm bot.
+  - `src/pvp/bots.ts`: bot ra quyết định trên **bản sao ván đã che bài**: mọi lá nó không được thấy (bài người khác, phần bộ bài chưa chia) được thay bằng lá ngẫu nhiên, nên không thể "nhìn trộm". Preflop: bảng cash 200bb 6-max; bàn 7–8 người dùng bảng 6-max khi các ghế đầu (UTG, UTG+1) đã fold, bàn 2–5 người coi như các ghế thiếu đã fold; trường hợp khác dùng heuristic PvE. Postflop: equity + kiểu bot như PvE. Kiểu bot (GTO / Nit / Station / Maniac) bốc ngẫu nhiên khi thêm, không gửi xuống client.
+  - `PvpTable`: `addBot` (chỉ chủ phòng; tên Akira, Mei, Sora, Ren, Yuki, Haru, Kai, Nao), bot suy nghĩ 0,7–1,8 giây rồi mới đánh (`botActAt`, mỗi lần `tick` chỉ một quyết định), không bao giờ hết giờ, tự top-up, không làm chủ phòng, không có lịch sử. Chỉ chia ván khi có ít nhất 1 người thật sẵn sàng; người thật cuối cùng rời thì bot rời theo.
+  - Bot nhường ghế: phòng đủ 8 mà có bot thì người mới vẫn vào được. Bot không trong ván rời ngay; nếu bot nào cũng đang trong ván thì người mới chờ (`welcome.seat = null`, màn "Phòng đã đủ 8 ghế. Một bot sẽ nhường ghế…") và vào đúng ghế đó khi ván kết thúc. Phòng toàn người thật vẫn báo phòng đầy.
+  - Giao diện: ghế trống có "+ Bot" (chủ phòng), nút "+ Thêm bot" ở phòng chờ và bảng phòng, nhãn BOT trên ghế và bảng người chơi, "Bỏ bot" (không cần xác nhận).
+  - Server: dựng sẵn bảng preflop + bộ nhớ EV + bản khoá của các kiểu bot lúc khởi động (~70 ms), vì một lượt xử lý ở gói Free Cloudflare chỉ có 10 ms CPU. Một quyết định bot: trung vị 0,02 ms, p95 ~1,7 ms. Bundle Worker 137 KB gzip.
+  - Test: `tests/pvpBots.test.ts` (bản che bài giữ đúng phần thấy được; quyết định không đổi khi đổi bài người khác; ánh xạ 8→6 người; bàn 8 bot 800 ván), `tests/pvpTableBots.test.ts` (luật, nhường ghế, snapshot, 600 ván 2 người + 6 bot, Room). Đã thử bằng `wrangler dev` + Chrome headless: chủ phòng thêm 6 bot, chơi, người thứ 8 vào, người thứ 9 chờ rồi được nhường ghế. 116 test pass.
+  - Đo bot đấu bot 8 người (6.000 ván): chênh lệch giữa các kiểu nằm trong nhiễu (stack 200bb dao động rất lớn), nên test chỉ kiểm tra phong cách (Maniac, Station, GTO vào pot nhiều hơn Nit), không khẳng định kiểu nào thắng.
 - Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
 ## Giới hạn đã biết
@@ -108,4 +117,3 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
 - Bot trong tab Luyện cầm bài ngẫu nhiên nên không lật bài sau khi trả lời.
 - Dữ liệu chỉ nằm trong trình duyệt của từng máy (bản PWA và bản 1 file tách riêng), chưa có xuất/nhập.
 - Màn 360px rất chật: khi SB, BB và bạn cùng có cược, chip của SB và của bạn có thể chạm nhau.
-- Engine chỉ có tên vị trí đến 6 người (`positionNames`); chế độ PvP 8 người cần mở rộng (P1 trong kế hoạch PvP).

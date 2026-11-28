@@ -55,7 +55,7 @@ describe('PvP table with bots', () => {
     expect(t.addBot('h', undefined, T0)).toEqual({ ok: false, error: 'roomFull' });
   });
 
-  it('host + one bot can play; the bot thinks 1–2.5 s, never times out, and keeps no history', () => {
+  it('host + one bot can play; the bot thinks 0.7–1.8 s, never times out, and keeps no history', () => {
     const t = new PvpTable({ now: T0, randInt: seeded(2) });
     t.join('h', 'Host', 0, T0);
     t.addBot('h', 1, T0);
@@ -127,6 +127,11 @@ describe('PvP table with bots', () => {
     expect(t.player(yielder.id)).toBeNull();
     expect(t.pending).toEqual([]);
     expect(t.viewFor('b').waitingSeat).toBe(false);
+    expect(t.phase).toBe('between');
+    const lr = t.viewFor('b').lastResult!; // the bot's result is not shown as b's
+    expect(lr.net[yielder.seat]).toBeUndefined();
+    expect(lr.names[yielder.seat]).toBe(yielder.name); // winners are still named correctly
+    expect(t.viewFor('b').seats[yielder.seat]!.cards).toBeUndefined();
     conserved(t);
   });
 

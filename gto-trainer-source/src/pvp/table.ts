@@ -29,8 +29,8 @@ export const MAX_PENDING_SUMMARIES = 30;
 export type JoinError = 'roomFull' | 'seatTaken' | 'badName' | 'alreadySeated';
 export type AddBotError = 'notHost' | 'roomFull' | 'seatTaken';
 /** How long a bot "thinks" before acting (uniform in [min, max]). */
-export const BOT_MIN_MS = 1_000;
-export const BOT_MAX_MS = 2_500;
+export const BOT_MIN_MS = 700;
+export const BOT_MAX_MS = 1_800;
 export type ActError = 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated';
 
 export interface PvpPlayer {
@@ -91,6 +91,8 @@ export interface ResultView {
   net: Record<number, number>;
   /** cards shown at showdown, by table seat */
   shown: Record<number, Card[]>;
+  /** names of the players dealt in, by table seat (a seat may have changed hands since) */
+  names: Record<number, string>;
 }
 
 export interface TableView {
@@ -564,8 +566,9 @@ export class PvpTable {
       return ps;
     });
     // shown cards of the last finished hand
-    if (this.phase === 'between' && this.lastResult) {
-      for (const [s, c] of Object.entries(this.lastResult.shown)) {
+    const shownRes = this.phase === 'between' ? this.resultForView() : null;
+    if (shownRes) {
+      for (const [s, c] of Object.entries(shownRes.shown)) {
         const ps = seats[Number(s)];
         if (ps) ps.cards = c.slice();
       }
@@ -592,7 +595,7 @@ export class PvpTable {
       deadline: h ? this.deadline : null,
       nextHandAt: this.phase === 'between' ? this.betweenUntil : null,
       seats,
-      lastResult: this.phase === 'between' ? this.lastResult : null,
+      lastResult: this.phase === 'between' ? this.resultForView() : null,
       blinds: { sb: PVP_SB, bb: PVP_BB },
       waitingSeat: !!id && this.isPending(id),
     };
@@ -649,6 +652,19 @@ export class PvpTable {
   }
 
   // ---------------------------------------------------------------- internals
+
+  /** The last result without net / cards for seats someone else has taken since (a bot gave its seat). */
+  private resultForView(): ResultView | null {
+    const r = this.lastResult;
+    if (!r) return null;
+    const out = structuredClone(r);
+    for (const k of Object.keys(out.net)) {
+      const s = Number(k);
+      const hi = this.handSeats.indexOf(s);
+      if (this.seats[s] && this.seats[s]!.id !== this.handIds[hi]) { delete out.net[s]; delete out.shown[s]; }
+    }
+    return out;
+  }
 
   private touch() { this.version++; }
 
@@ -772,7 +788,7 @@ export class PvpTable {
     this.lastResult = {
       handId: this.handId,
       pots: res.pots.map(p => ({ amount: p.amount, winners: p.winners.map(w => this.handSeats[w]) })),
-      net, shown,
+      net, shown, names: Object.fromEntries(this.handSeats.map((s, i) => [s, this.handNames[i]])),
     };
     // per-player summaries (only for players still at the table)
     const actions = h.log.filter(a => !a.type.startsWith('post')).map(a => (a.type === 'bet' || a.type === 'raise' ? { seat: a.seat, type: a.type, to: a.to } : { seat: a.seat, type: a.type }));

@@ -187,12 +187,15 @@ function seatHTML(v: TableView, s: PublicSeat | null, seat: number, slotIdx: num
   const slot = slots[slotIdx];
   const you = v.you;
   if (!s) {
-    if (!canMove) return '';
-    return `<button class="seat empty" style="left:${slot.x}%;top:${slot.y}%" data-act="pvp-seat" data-seat="${seat}"><div class="plate"><div class="nm">+ Ngồi đây</div></div></button>`;
+    const isHost = v.you !== null && v.hostSeat === v.you;
+    if (!canMove && !isHost) return '';
+    const sit = canMove ? `<button class="nm" data-act="pvp-seat" data-seat="${seat}">+ Ngồi đây</button>` : '';
+    const bot = isHost ? `<button class="addbot" data-act="pvp-addbot" data-seat="${seat}">+ Bot</button>` : '';
+    return `<div class="seat empty" style="left:${slot.x}%;top:${slot.y}%"><div class="plate">${sit}${bot}</div></div>`;
   }
   const hero = seat === you;
   const res = v.phase === 'between' ? v.lastResult : null;
-  const winner = !!res && res.pots.some(p => p.winners.includes(seat));
+  const winner = !!res && res.net[seat] !== undefined && res.pots.some(p => p.winners.includes(seat));
   const toact = v.toActSeat === seat;
   let cards = '';
   if (s.cards) cards = s.cards.map(c => cardHTML(c, hero ? dealCls(v.handId, c) : '')).join('');
@@ -241,7 +244,7 @@ function seatHTML(v: TableView, s: PublicSeat | null, seat: number, slotIdx: num
     ${top ? '' : labelSlot}
     <div class="cards">${cards}</div>
     <div class="plate">${posTokenHTML(s.position, S().posColor)}
-      <div class="nm">${s.isHost ? '<i class="crown" title="Chủ phòng">★</i>' : ''}${escapeHTML(s.name)}</div>
+      <div class="nm">${s.isHost ? '<i class="crown" title="Chủ phòng">★</i>' : ''}${s.bot ? '<i class="bottag">BOT</i>' : ''}${escapeHTML(s.name)}</div>
       <div class="stk">${s.stack === 0 && s.allIn && v.phase === 'hand' ? 'All-in' : fmt(s.stack)}</div>${flags ? `<div class="flags">${flags}</div>` : ''}${timer}</div>
     ${top ? labelSlot : ''}
     ${emo ? `<div class="emo">${EMOJIS[emo.e]}</div>` : ''}
@@ -252,7 +255,7 @@ function resultLine(v: TableView): string {
   const res = v.phase === 'between' ? v.lastResult : null;
   if (!res) return '';
   const winners = [...new Set(res.pots.flatMap(p => p.winners))];
-  const names = winners.map(s => (s === v.you ? 'Bạn' : escapeHTML(v.seats[s]?.name ?? '?')));
+  const names = winners.map(s => (s === v.you && res.net[s] !== undefined ? 'Bạn' : escapeHTML(res.names?.[s] ?? v.seats[s]?.name ?? '?')));
   const mine = v.you !== null ? res.net[v.you] : undefined;
   const me = mine === undefined ? '' : mine > 0 ? ` · bạn <b class="pos">+${fmt(mine)}</b>` : mine < 0 ? ` · bạn <b class="neg">−${fmt(-mine)}</b>` : '';
   return `${names.join(', ')} thắng${me}`;
@@ -328,10 +331,15 @@ function waitingReasons(v: TableView, isHost: boolean): string {
     const r = s.needsTopup ? 'hết chip, chờ top-up' : !s.connected ? 'mất kết nối' : 'đang ngồi ngoài';
     return `<li>${who}: ${r}</li>`;
   }).join('');
+  if (ready.length >= 2 && !ready.some(s => !s.bot)) {
+    return `<div class="waiting">Bot không tự chơi với nhau: cần ít nhất 1 người sẵn sàng.${why ? `<ul class="why">${why}</ul>` : ''}</div>`;
+  }
   if (ready.length >= 2) {
     return isHost ? '<button class="btn primary" data-act="pvp-next">Chia ván mới</button>' : '<div class="waiting">Sắp chia ván mới…</div>';
   }
-  return `<div class="waiting">Cần ít nhất 2 người sẵn sàng để chia ván (đang có ${ready.length}).${why ? `<ul class="why">${why}</ul>` : ' Mời thêm bạn vào phòng.'}</div>`;
+  const more = isHost ? ' Mời thêm bạn hoặc thêm bot.' : ' Mời thêm bạn vào phòng.';
+  const add = isHost && seats.length < PVP_SEATS ? '<button class="btn" data-act="pvp-addbot">+ Thêm bot</button>' : '';
+  return `<div class="waiting">Cần ít nhất 2 người sẵn sàng để chia ván (đang có ${ready.length}).${why ? `<ul class="why">${why}</ul>` : more}</div>${add}`;
 }
 
 function smallRow(v: TableView): string {
@@ -346,6 +354,9 @@ function actionsHTML(v: TableView | null): string {
   const c = P.client!;
   if (!v || c.status === 'connecting') return `<div class="actions"><div class="waiting">Đang vào phòng ${c.code}…</div></div>`;
   if (c.status === 'reconnecting') return `<div class="actions"><div class="waiting">Mất kết nối, đang nối lại… Ghế của bạn được giữ 2 phút.</div></div>`;
+  if (v.waitingSeat) {
+    return `<div class="actions"><div class="waiting seatwait"><b>Phòng đã đủ 8 ghế.</b> Một bot sẽ nhường ghế cho bạn ngay khi ván này kết thúc…</div>${emojiBar()}</div>`;
+  }
   const me = v.you !== null ? v.seats[v.you] : null;
   const isHost = v.hostSeat === v.you;
   const players = v.seats.filter(Boolean).length;
@@ -385,7 +396,8 @@ function actionsHTML(v: TableView | null): string {
     main = topup;
   } else if (!v.started) {
     main = isHost
-      ? `<button class="btn primary" data-act="pvp-start" ${players < 2 ? 'disabled' : ''}>Bắt đầu${players < 2 ? '<small>cần ít nhất 2 người</small>' : `<small>${players} người đã ngồi</small>`}</button>`
+      ? `<button class="btn primary" data-act="pvp-start" ${players < 2 ? 'disabled' : ''}>Bắt đầu${players < 2 ? '<small>cần ít nhất 2 người (hoặc thêm bot)</small>' : `<small>${players} người đã ngồi</small>`}</button>
+         ${players < PVP_SEATS ? '<button class="btn" data-act="pvp-addbot">+ Thêm bot</button>' : ''}`
       : `<div class="waiting">Chờ chủ phòng bắt đầu… (${players} người đã ngồi)</div>`;
   } else if (v.paused && v.phase !== 'hand') {
     main = isHost ? '<button class="btn primary" data-act="pvp-resume">Tiếp tục chơi</button>' : '<div class="waiting">Chủ phòng đang tạm dừng bàn</div>';
@@ -410,8 +422,8 @@ function sideHTML(v: TableView | null): string {
   const rows = v ? v.seats.map((s, i) => {
     if (!s) return '';
     const hud = s.hud.hands ? `${Math.round(s.hud.vpip / s.hud.hands * 100)}/${Math.round(s.hud.pfr / s.hud.hands * 100)} · ${s.hud.hands}` : '–';
-    const kick = isHost && !s.isYou ? `<button class="mini-btn" data-act="pvp-kick" data-seat="${i}">Mời ra</button>` : '';
-    return `<tr class="${s.isYou ? 'me' : ''}"><td>${s.isHost ? '★ ' : ''}${escapeHTML(s.name)}${!s.connected && !s.leaving ? ' <span class="flag off">mất kết nối</span>' : ''}</td>
+    const kick = isHost && !s.isYou ? `<button class="mini-btn" data-act="pvp-kick" data-seat="${i}">${s.bot ? 'Bỏ bot' : 'Mời ra'}</button>` : '';
+    return `<tr class="${s.isYou ? 'me' : ''}"><td>${s.isHost ? '★ ' : ''}${s.bot ? '<i class="bottag">BOT</i>' : ''}${escapeHTML(s.name)}${!s.connected && !s.leaving ? ' <span class="flag off">mất kết nối</span>' : ''}</td>
       <td class="num">${fmt(s.stack)}</td><td class="num ${s.net >= 0 ? 'pos' : 'neg'}">${netBB(s.net)}</td><td class="num">${s.buyIns}</td><td class="num hudc">${hud}</td><td>${kick}</td></tr>`;
   }).join('') : '';
   const hist = c.history.slice(-8).reverse().map(h => {
@@ -420,8 +432,9 @@ function sideHTML(v: TableView | null): string {
   }).join('');
   return `<div class="panel pvp-room">
       <h3>Phòng ${c.code}<span class="grow"></span><button class="mini-btn" data-act="pvp-share">Chia sẻ link</button></h3>
-      <div class="note">Gửi link hoặc mã phòng cho bạn bè. Tối đa 8 người, không có người xem.</div>
-      ${isHost && v?.started ? `<div class="row host-row">${v.paused ? '<button class="mini-btn" data-act="pvp-resume">Tiếp tục</button>' : '<button class="mini-btn" data-act="pvp-pause">Tạm dừng sau ván này</button>'}</div>` : ''}
+      <div class="note">Gửi link hoặc mã phòng cho bạn bè. Tối đa 8 người, không có người xem.${isHost ? ' Thiếu người thì thêm bot; bạn bè vào sau sẽ được bot nhường ghế.' : ''}</div>
+      ${isHost ? `<div class="row host-row">${v?.started ? (v.paused ? '<button class="mini-btn" data-act="pvp-resume">Tiếp tục</button>' : '<button class="mini-btn" data-act="pvp-pause">Tạm dừng sau ván này</button>') : ''}
+        <button class="mini-btn" data-act="pvp-addbot" ${v && v.seats.every(Boolean) ? 'disabled' : ''}>+ Thêm bot</button></div>` : ''}
       <button class="btn leave" data-act="pvp-leave">Rời phòng</button>
     </div>
     <div class="panel">
@@ -461,7 +474,7 @@ export function pvpSideHTML(): string {
   if (!inRoom()) {
     return `<div class="panel"><h3>Cách chơi</h3><div class="note pvp-help">
       <p>1. Nhập tên, bấm <b>Tạo phòng mới</b>.</p><p>2. Bấm <b>Chia sẻ link</b> và gửi cho bạn bè (Zalo, Messenger…), hoặc đọc mã phòng 6 ký tự.</p>
-      <p>3. Đủ người thì chủ phòng bấm <b>Bắt đầu</b>. Mỗi lượt có 30 giây.</p>
+      <p>3. Đủ người thì chủ phòng bấm <b>Bắt đầu</b>. Thiếu người, chủ phòng có thể <b>thêm bot</b>; bot nhường ghế khi bạn bè vào sau. Mỗi lượt có 30 giây.</p>
       <p>Rớt mạng: ghế và chip được giữ 2 phút. Rời phòng: mất chip, vào lại có 200BB.</p></div></div>`;
   }
   return sideHTML(P.client!.view);
@@ -578,8 +591,14 @@ export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
     case 'pvp-emoji': c?.send({ t: 'emoji', e: Number(el.dataset.e) }); P.emojiOpen = false; P.host!.render(); break;
     case 'pvp-share': share(); break;
     case 'pvp-leave': P.confirm = { kind: 'leave' }; P.host!.render(); break;
+    case 'pvp-addbot': {
+      const seat = el.dataset.seat !== undefined ? Number(el.dataset.seat) : undefined;
+      c?.send({ t: 'host', cmd: 'addBot', seat });
+      break;
+    }
     case 'pvp-kick': {
       const seat = Number(el.dataset.seat);
+      if (c?.view?.seats[seat]?.bot) { c.send({ t: 'host', cmd: 'kick', seat }); break; }
       P.confirm = { kind: 'kick', seat, name: c?.view?.seats[seat]?.name ?? '' };
       P.host!.render();
       break;
