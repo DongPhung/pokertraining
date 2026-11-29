@@ -106,6 +106,7 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - Server: dựng sẵn bảng preflop + bộ nhớ EV + bản khoá của các kiểu bot lúc khởi động (~70 ms), vì một lượt xử lý ở gói Free Cloudflare chỉ có 10 ms CPU. Một quyết định bot: trung vị 0,02 ms, p95 ~1,7 ms. Bundle Worker 137 KB gzip.
   - Test: `tests/pvpBots.test.ts` (bản che bài giữ đúng phần thấy được; quyết định không đổi khi đổi bài người khác; ánh xạ 8→6 người; bàn 8 bot 800 ván), `tests/pvpTableBots.test.ts` (luật, nhường ghế, snapshot, 600 ván 2 người + 6 bot, Room). Đã thử bằng `wrangler dev` + Chrome headless: chủ phòng thêm 6 bot, chơi, người thứ 8 vào, người thứ 9 chờ rồi được nhường ghế. 116 test pass.
   - Đo bot đấu bot 8 người (6.000 ván): chênh lệch giữa các kiểu nằm trong nhiễu (stack 200bb dao động rất lớn), nên test chỉ kiểm tra phong cách (Maniac, Station, GTO vào pot nhiều hơn Nit), không khẳng định kiểu nào thắng.
+- Sửa 30/11/2026 (nhánh `pvp`, user muốn học chiến thuật bot): ở Giải đấu và Cash, hết ván là **lật bài mọi bot**, kể cả bot đã fold (ghế fold vẫn mờ), ở mọi ván bạn được chia bài. Cài đặt ⚙ mới "Lật bài bot khi hết ván": Mọi ván bạn được chia bài (mặc định) / Chỉ khi bạn chưa fold / Tắt (chỉ lật khi showdown). Không ảnh hưởng tab Bạn bè và Luyện. Đã thử bằng Chrome headless (fold preflop → 5 bot đều lật). 116 test pass.
 - Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
 ## Giới hạn đã biết

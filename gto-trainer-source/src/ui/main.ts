@@ -703,8 +703,14 @@ function render() {
 }
 
 interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
+/** Tour/cash: once a hand the hero was dealt into is over, flip every bot's cards (folded ones too) so the hero can study their lines. */
+function revealBotsNow(): boolean {
+  const h = S.hand;
+  if (!h || !h.finished || !isPlay() || S.heroSeat < 0 || S.set.revealBots === 'off') return false;
+  return S.set.revealBots === 'dealt' || !h.folded[S.heroSeat];
+}
 function liveView(): TableView {
-  const v: TableView = { names: S.names, slots: S.slots, ghosts: S.ghosts, heroSeat: S.heroSeat, revealAll: false, resultText: S.resultText };
+  const v: TableView = { names: S.names, slots: S.slots, ghosts: S.ghosts, heroSeat: S.heroSeat, revealAll: revealBotsNow(), resultText: S.resultText };
   if (S.mode === 'cash' && S.cash) {
     v.badges = S.cash.table.seats.map((x, i) => {
       const l = hudLine(x.hud);
@@ -1100,6 +1106,7 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Trainer</span>${ck('trainer', st.trainer, 'Chấm từng quyết định')}</div>
       <div class="cfg-row"><span>Tốc độ bot</span>${sel('speed', [['slow', 'Chậm'], ['normal', 'Thường'], ['fast', 'Nhanh']], st.speed)}</div>
       <div class="cfg-row"><span>Sang ván mới</span>${sel('autoNext', [[0, 'Bấm tay'], [2, 'Tự động sau 2 giây'], [4, 'Tự động sau 4 giây']], st.autoNext)}</div>
+      <div class="cfg-row"><span>Lật bài bot khi hết ván</span>${sel('revealBots', [['dealt', 'Mọi ván bạn được chia bài'], ['stayed', 'Chỉ khi bạn chưa fold'], ['off', 'Tắt (chỉ lật khi showdown)']], st.revealBots)}</div>
       <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
       <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>
       <div class="note">${treeNote()}</div>
