@@ -1,4 +1,4 @@
-import type { Feedback, Grade } from './trainer';
+import type { Feedback, Grade, DecisionFacts } from './trainer';
 import type { Advice, GridLayer } from '../bot/advisor';
 import { Hand, type Action } from '../engine/game';
 
@@ -16,6 +16,7 @@ export interface StoredFeedback {
   evLoss: number;
   category: string;
   unit?: '$' | 'bb';
+  facts?: DecisionFacts;
   advice: StoredAdvice;
 }
 
@@ -32,6 +33,8 @@ export interface StoredAdvice {
   exploit?: { label: string; key: string; gain: number; note: string; evs: { label: string; ev: number }[] };
   layers?: { label: string; color: string; freq: number[] }[];
   present?: number[];
+  equity?: number;
+  quality?: Advice['quality'];
 }
 
 export interface HandRecord {
@@ -106,12 +109,15 @@ export function storeFeedback(f: Feedback, decisionIdx: number): StoredFeedback 
   return {
     decisionIdx, handNo: f.handNo, street: f.street, handName: f.handName, position: f.position, chosen: f.chosen,
     grade: f.grade, title: f.title, detail: f.detail, evLoss: f.evLoss, category: categoryOfFeedback(f), unit: a.unit,
+    facts: f.facts,
     advice: {
       source: a.source, kind: a.kind, note: a.note, exact: a.exact, restLabel: a.restLabel, handClass: a.handClass,
       unit: a.unit, game: a.game, exploit: a.exploit,
       options: a.options.map(o => ({ key: o.key, label: o.label, freq: r3(o.freq), ev: o.ev })),
       layers: a.layers?.map(layerOut),
       present: a.present ? Array.from(a.present) : undefined,
+      equity: a.equity !== undefined ? r3(a.equity) : undefined,
+      quality: a.quality,
     },
   };
 }
@@ -124,6 +130,7 @@ export function adviceFromStored(s: StoredAdvice): Advice {
     options: s.options.map(o => ({ key: o.key as never, label: o.label, freq: o.freq, ev: o.ev, action: { type: 'check' } })),
     layers: s.layers?.map(l => ({ label: l.label, color: l.color, freq: Float64Array.from(l.freq) })),
     present: s.present ? Float64Array.from(s.present) : undefined,
+    equity: s.equity, quality: s.quality,
   };
 }
 

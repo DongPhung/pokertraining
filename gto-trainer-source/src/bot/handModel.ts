@@ -257,6 +257,7 @@ export class HandModel {
       source: 'solver', kind: 'postflop', handClass: COMBO_CLASS[combo], unit: 'bb', game: 'cash',
       note: `Flop HU chip EV · dữ liệu giải trước: ${spot.label}, flop mẫu ${REP_FLOPS[f.rep!]} (gần nhất với flop này) · nhóm tay: ${BUCKET_NAMES[bucket]}${same} · EV trung bình theo nhóm tay, tính so với nước tốt nhất`,
       options, restLabel: h.legal().toCall > 0 ? 'Fold' : 'Check',
+      quality: { kind: 'book', potBB: h.pot / h.bb },
     };
     cacheByBucket?.set(bucket, adv);
     return adv;
@@ -532,7 +533,8 @@ export class HandModel {
       } else if (src === 'solve' && f) {
         const node = await pfQuery(f.sid!, f.spath, [combo]);
         const adv = node ? this.nodeAdvice(seat, combo, node,
-          `Solver flop HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote({ iterations: f.iterations!, conv: f.conv!, tree: f.tree!, street: 1 })})`) : null;
+          `Solver flop HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote({ iterations: f.iterations!, conv: f.conv!, tree: f.tree!, street: 1 })})`,
+          { iters: f.iterations!, conv: f.conv! }) : null;
         if (adv) return adv;
         f.valid = false;
       }
@@ -543,11 +545,12 @@ export class HandModel {
     const node = await pfQuery(this.solve.sid, this.solve.path, [combo]);
     if (!node) { this.solve.valid = false; return null; }
     return this.nodeAdvice(seat, combo, node,
-      `Solver ${h.street === 2 ? 'turn' : 'river'} HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote(this.solve)})`);
+      `Solver ${h.street === 2 ? 'turn' : 'river'} HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote(this.solve)})`,
+      { iters: this.solve.iterations, conv: this.solve.conv });
   }
 
   /** Advice for a combo at a solved decision node (strategy, EV of every action, range grid). */
-  private nodeAdvice(seat: number, combo: number, node: PFNode, note: string): Advice | null {
+  private nodeAdvice(seat: number, combo: number, node: PFNode, note: string, q?: { iters: number; conv: number }): Advice | null {
     const h = this.h;
     const j = node.combos.indexOf(combo);
     const strat = j >= 0 ? node.strategy.map(s => s[j]) : null;
@@ -579,7 +582,26 @@ export class HandModel {
       source: 'solver', kind: 'postflop', handClass: COMBO_CLASS[combo],
       unit: this.ctx.cash ? 'bb' : '$', game: this.ctx.cash ? 'cash' : 'tour',
       note, options: opts, layers, present, restLabel: facing ? 'Fold' : 'Check',
+      quality: { kind: 'solve', iters: q?.iters, conv: q && Number.isFinite(q.conv) ? Math.max(0, q.conv) : undefined, potBB: h.pot / h.bb },
     };
+  }
+
+  /**
+   * Hero's chance to win at showdown with the real hand vs the opponent's tracked range on the current
+   * board (unknown cards dealt at random). Null outside a heads-up pot or without a range to compare to.
+   */
+  heroEquity(seat: number, samples = 160): number | null {
+    const h = this.h;
+    if (h.street === 0) return null;
+    this.initRanges();
+    if (!this.hu || !this.hu.includes(seat)) return null;
+    const opp = this.hu[0] === seat ? this.hu[1] : this.hu[0];
+    const oppR = this.ranges.get(opp);
+    if (!oppR) return null;
+    const mine = new Float64Array(NUM_COMBOS);
+    mine[comboIndex(h.hole[seat][0], h.hole[seat][1])] = 1;
+    const e = this.comboEquities(mine, oppR, samples).get(comboIndex(h.hole[seat][0], h.hole[seat][1]));
+    return e === undefined ? null : e;
   }
 
   /** Short description of the flop source for the status line (null outside a heads-up flop). */

@@ -13,6 +13,8 @@ import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
 import { simulateCash } from '../sim/cashSim';
 import type { AdvisorCtx } from '../bot/advisor';
 import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
+import { explainDecision, EXPLAIN_FAQ, type ExplainInput, type Outcome } from '../trainer/explain';
+import { escapeHTML } from './shared';
 import { className, classOf } from '../gto/handclass';
 import { icm } from '../gto/icm';
 import {
@@ -54,6 +56,9 @@ const S = {
   advice: null as Advice | null, // precomputed for hero's current decision
   showHint: false,
   lastFeedback: null as Feedback | null,
+  /** the hand `lastFeedback` was graded in (its result explains why a grade and a result can disagree) */
+  fbHand: null as Hand | null,
+  faqOpen: false,
   history: [] as Feedback[],
   stats: { graded: 0, good: 0, mistakes: 0, evLoss: 0 } as SessionStats,
   statsBB: { graded: 0, good: 0, mistakes: 0, evLoss: 0 } as SessionStats,
@@ -197,6 +202,10 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
   let a: Advice | null = null;
   if (m && m.h === h) {
     try { a = await m.advise(seat); } catch (e) { console.error(e); }
+    // hero: how often the real hand wins vs the opponent's range, for the explanation
+    if (a && seat === S.heroSeat && h.street > 0) {
+      try { const e = m.heroEquity(seat); if (e !== null) a = { ...a, equity: e }; } catch (e) { console.error(e); }
+    }
   }
   if (!a) a = advise(h, seat, ctxNow());
   // cash bots bend postflop play toward their profile
@@ -292,6 +301,7 @@ function heroAct(a: Action) {
     const handNo = S.mode === 'tour' ? (S.t!.handNo + 1) : S.mode === 'cash' && S.cash ? S.cash.table.handNo + 1 : S.history.length + 1;
     const fb = gradeDecision(h, S.heroSeat, a, adv, handNo);
     S.lastFeedback = fb;
+    S.fbHand = h;
     S.history.unshift(fb);
     if (S.history.length > 60) S.history.pop();
     if (unitOf(adv) === 'bb') S.statsBB = updateStats(S.statsBB, fb); else S.stats = updateStats(S.stats, fb);
@@ -367,7 +377,7 @@ function decisionsOf(h: Hand): HandRecord['actions'] {
 }
 
 // ---------------- switching modes (pause / resume tournament & cash) ----------------
-const PLAY_KEYS = ['hand', 'names', 'slots', 'ghosts', 'heroSeat', 'handOver', 'resultText', 'model', 'rec', 'lastFeedback'] as const;
+const PLAY_KEYS = ['hand', 'names', 'slots', 'ghosts', 'heroSeat', 'handOver', 'resultText', 'model', 'rec', 'lastFeedback', 'fbHand'] as const;
 function leavePlay() {
   if (!isPlay()) return;
   clearTimeout(S.timer);
@@ -674,6 +684,7 @@ function render() {
       side = `${trainerHTML()}${S.mode === 'cash' ? cashSessionHTML() + logHTML() : S.mode === 'tour' ? logHTML() : drillConfigHTML()}`;
     }
   }
+  const keep = typingNow() ? (() => { const e = document.activeElement as HTMLInputElement; return { id: e.id, value: e.value, a: e.selectionStart, b: e.selectionEnd }; })() : null;
   app.innerHTML = `
     <div class="app">
       <div class="topbar">
@@ -700,6 +711,14 @@ function render() {
   const slider = $<HTMLInputElement>('#raise-slider');
   if (slider) slider.addEventListener('input', () => { S.raiseTo = Number(slider.value); updateRaiseLabels(); });
   if (S.mode === 'pvp') pvpAfterRender(app);
+  if (keep?.id) {
+    const el = document.getElementById(keep.id);
+    if (el instanceof HTMLInputElement) {
+      if (el.value !== keep.value) el.value = keep.value;
+      el.focus({ preventScroll: true });
+      try { el.setSelectionRange(keep.a, keep.b); } catch { /* some input types have no selection */ }
+    }
+  }
 }
 
 interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
@@ -1026,13 +1045,14 @@ function trainerHTML(): string {
   const fbHTML = fb ? `<div class="fb ${fb.grade}">
       <div class="t">${fb.title}</div>
       <div class="m">Ván ${fb.handNo} · ${STREET_NAMES[fb.street]} · ${fb.position} · ${fb.handName} · bạn chọn <b>${fb.chosen}</b></div>
+      ${explainHTML({ grade: fb.grade, evLoss: fb.evLoss, chosen: fb.chosen, street: fb.street, advice: fb.advice, facts: fb.facts }, liveOutcome())}
       ${adviceHTML(fb.advice, fb.advice.handClass)}
     </div>` : `<div class="empty">Chưa có quyết định nào. Mỗi lần bạn hành động, trainer sẽ chấm ở đây.</div>`;
   const cashView = S.mode === 'cash' || isCashDrill();
   const st = cashView ? S.statsBB : S.stats;
   const hist = S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
   return `<div class="panel"><h3><span class="grow">Trainer</span></h3>
-    <div style="display:grid;gap:10px">${hint}${fbHTML}</div></div>
+    <div style="display:grid;gap:10px">${hint}${fbHTML}${faqHTML()}</div></div>
     <div class="panel"><h3>Phiên luyện</h3>
       <div class="stats"><div><b>${st.graded}</b><span>Đã chấm</span></div><div><b>${st.graded ? Math.round(st.good / st.graded * 100) : 0}%</b><span>Chuẩn</span></div><div><b>${st.mistakes}</b><span>Lỗi</span></div><div><b>${cashView ? st.evLoss.toFixed(1) + 'bb' : money(st.evLoss)}</b><span>EV mất</span></div></div>
       ${hist ? `<div class="history" style="margin-top:10px">${hist}</div>` : ''}
@@ -1133,7 +1153,17 @@ function syncDock() {
   const h = dock && window.matchMedia('(max-width: 959px)').matches ? dock.getBoundingClientRect().height : 0;
   document.documentElement.style.setProperty('--dock-h', `${Math.ceil(h)}px`);
 }
-window.addEventListener('resize', () => { if (S.waitingHero || S.mode === 'pvp') render(); else syncDock(); });
+/** A text box has focus (the on-screen keyboard is probably up). */
+function typingNow(): boolean {
+  const a = document.activeElement;
+  return a instanceof HTMLTextAreaElement || (a instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button'].includes(a.type));
+}
+// The soft keyboard resizes the page on Android. Re-drawing the whole screen then replaces the text box
+// being typed in, which closes the keyboard at once — so while typing, only the dock height is updated.
+window.addEventListener('resize', () => {
+  if (typingNow()) { syncDock(); return; }
+  if (S.waitingHero || S.mode === 'pvp') render(); else syncDock();
+});
 
 // ---------------- review & stats ----------------
 function handCardsText(cards: number[]): string {
@@ -1192,13 +1222,39 @@ function reviewMainHTML(rec: HandRecord | null): string {
     </div>`;
 }
 
-function storedFbHTML(f: StoredFeedback): string {
+function storedFbHTML(f: StoredFeedback, rec?: HandRecord): string {
   const adv = adviceFromStored(f.advice);
+  const outcome = rec && rec.bb > 0 ? { netBB: rec.heroNet / rec.bb } : null;
   return `<div class="fb ${f.grade}">
     <div class="t">${f.title}</div>
     <div class="m">${STREET_NAMES[f.street]} · ${f.position} · ${f.handName} · bạn chọn <b>${f.chosen}</b> · ${f.category}</div>
+    ${explainHTML({ grade: f.grade, evLoss: f.evLoss, chosen: f.chosen, street: f.street, advice: adv, facts: f.facts }, outcome)}
     ${adviceHTML(adv, adv.handClass)}
   </div>`;
+}
+
+/** Result of the hand the last graded decision was made in (null while it is still being played). */
+function liveOutcome(): Outcome | null {
+  const h = S.fbHand;
+  if (!h || h !== S.hand || !h.finished || !h.result || S.heroSeat < 0 || h.bb <= 0) return null;
+  const net = h.result.net[S.heroSeat];
+  return net === undefined ? null : { netBB: net / h.bb };
+}
+
+/** The "why this grade" text, the comparison of the actions, and (after the hand) result vs decision. */
+function explainHTML(inp: ExplainInput, outcome: Outcome | null): string {
+  const ex = explainDecision(inp, outcome);
+  const unit = inp.advice.unit === 'bb' ? 'bb' : '$';
+  const showTable = ex.rows.length > 1 && ex.rows.some(r => r.gap !== null);
+  const table = showTable ? `<table class="xtable"><thead><tr><th>Nước đi</th><th>GTO chơi</th><th>EV so với nước tốt nhất</th></tr></thead><tbody>${ex.rows.map(r =>
+    `<tr class="${r.mine ? 'mine' : ''}"><td>${escapeHTML(r.label)}${r.mine ? ' <i>◀ bạn</i>' : ''}</td><td>${Math.round(r.freq * 100)}%</td><td>${r.gap === null ? '–' : r.best ? 'tốt nhất' : '−' + fmtLoss(r.gap, unit)}</td></tr>`).join('')}</tbody></table>` : '';
+  const blocks = ex.blocks.map(b => `<div class="xb ${b.tone}"><b>${escapeHTML(b.head)}</b><p>${escapeHTML(b.text)}</p></div>`).join('');
+  return `<div class="explain">${blocks}${table}</div>`;
+}
+
+function faqHTML(): string {
+  const list = S.faqOpen ? `<div class="faq">${EXPLAIN_FAQ.map(x => `<div class="xb info"><b>${escapeHTML(x.q)}</b><p>${escapeHTML(x.a)}</p></div>`).join('')}</div>` : '';
+  return `<button class="btn ghost" data-act="faq">${S.faqOpen ? 'Ẩn giải thích' : 'Vì sao trainer chấm vậy?'}</button>${list}`;
 }
 
 function reviewSideHTML(rec: HandRecord | null): string {
@@ -1208,7 +1264,7 @@ function reviewSideHTML(rec: HandRecord | null): string {
     const cur = rec.feedback.find(f => f.decisionIdx === step);
     const list = rec.feedback.map(f => `<button class="it linkish" data-act="review-step" data-step="${f.decisionIdx}">${gradeDot(f.grade)}<span>${STREET_NAMES[f.street]} · ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, f.unit ?? '$') : 'tốt'}</span></button>`).join('');
     out += `<div class="panel"><h3>Quyết định của bạn trong ván</h3>
-      ${cur ? storedFbHTML(cur) : `<div class="empty">${rec.feedback.length ? 'Bấm một quyết định bên dưới, hoặc đi tới bước có quyết định của bạn để xem chấm điểm.' : 'Ván này không có quyết định nào được trainer ghi lại.'}</div>`}
+      ${cur ? storedFbHTML(cur, rec) : `<div class="empty">${rec.feedback.length ? 'Bấm một quyết định bên dưới, hoặc đi tới bước có quyết định của bạn để xem chấm điểm.' : 'Ván này không có quyết định nào được trainer ghi lại.'}</div>`}
       ${list ? `<div class="history" style="margin-top:10px">${list}</div>` : ''}</div>`;
   }
   out += statsHTML();
@@ -1260,6 +1316,7 @@ app.addEventListener('click', e => {
     case 'raise': heroAct({ type: 'raise', to: S.raiseTo }); break;
     case 'allin': if (h) heroAct({ type: 'raise', to: h.legal().maxTo }); break;
     case 'hint': S.showHint = true; render(); break;
+    case 'faq': S.faqOpen = !S.faqOpen; render(); break;
     case 'next-hand': nextHand(); break;
     case 'new-tour': newTournament(); break;
     case 'mode-tour': if (S.modal && S.mode === 'tour') newTournament(); else enterTour(); break;

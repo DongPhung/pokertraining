@@ -1,9 +1,29 @@
 import type { Action, Hand } from '../engine/game';
 import type { Advice } from '../bot/advisor';
 import { className } from '../gto/handclass';
+import { STRENGTH_PCT } from '../gto/equity';
+import { evaluate } from '../engine/evaluator';
+import { CATEGORY_NAMES_VI, categoryOf } from '../engine/evaluator';
 import { PRIZE_POOL } from '../engine/tournament';
 
 export type Grade = 'good' | 'mixed' | 'small' | 'big' | 'info';
+
+/** Plain numbers about the spot at the moment of the decision (before the action), used to explain the grade. */
+export interface DecisionFacts {
+  /** pot including every bet on the street, in bb */
+  potBB: number;
+  toCallBB: number;
+  /** equity needed to break even on a call (0..1); null when there is nothing to call */
+  need: number | null;
+  /** the bet you face as a share of the pot before it; null unless you face the first bet of the street */
+  betPct: number | null;
+  /** effective stack ÷ pot (postflop) */
+  spr: number | null;
+  /** name of your made hand on this board (postflop) */
+  made?: string;
+  /** preflop: your hand is in the top X (0..1) of starting hands */
+  pctTop?: number;
+}
 
 export interface Feedback {
   handNo: number;
@@ -16,6 +36,7 @@ export interface Feedback {
   detail: string;
   evLoss: number; // $ (prize pool units)
   advice: Advice;
+  facts?: DecisionFacts;
 }
 
 export interface SessionStats {
@@ -46,11 +67,33 @@ export function matchOption(h: Hand, a: Action): string {
   return L.isBet ? 'bet' : 'raise';
 }
 
+/** Facts about the spot (call before the action is applied). */
+export function decisionFacts(h: Hand, seat: number, advice: Advice): DecisionFacts {
+  const L = h.legal();
+  const bb = h.bb;
+  const pot = h.pot;
+  const toCall = L.toCall;
+  const need = toCall > 0 ? toCall / (pot + toCall) : null;
+  const betPct = h.street > 0 && toCall > 0 && h.streetBet[seat] === 0 && pot - toCall > 0 ? toCall / (pot - toCall) : null;
+  const facts: DecisionFacts = { potBB: pot / bb, toCallBB: toCall / bb, need, betPct, spr: null };
+  if (h.street > 0 && pot > 0) {
+    let opp = 0;
+    for (let i = 0; i < h.n; i++) if (i !== seat && !h.folded[i]) opp = Math.max(opp, h.stacks[i]);
+    facts.spr = Math.min(h.stacks[seat], opp) / pot;
+    if (h.board.length >= 3) {
+      try { facts.made = CATEGORY_NAMES_VI[categoryOf(evaluate([...h.hole[seat], ...h.board]))]; } catch { /* leave unnamed */ }
+    }
+  } else if (h.street === 0) {
+    facts.pctTop = STRENGTH_PCT[advice.handClass];
+  }
+  return facts;
+}
+
 export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, handNo: number): Feedback {
   const key = matchOption(h, a);
   const handName = className(advice.handClass);
   const position = h.positionNames()[seat];
-  const base = { handNo, street: h.street, handName, position, advice };
+  const base = { handNo, street: h.street, handName, position, advice, facts: decisionFacts(h, seat, advice) };
   const chosenOpt = closestOption(h, seat, a, key, advice)
     // a call that puts us all-in is the same as the "call" option in push/fold spots
     ?? (key === 'allin' ? advice.options.find(o => o.key === 'call') : undefined);

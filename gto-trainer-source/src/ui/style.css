@@ -461,6 +461,12 @@ body.two-color .card.c, body.two-color .mini.c { color: var(--spade); }
 .seat.empty .plate button.nm:hover { color: var(--accent); }
 .seat.empty .plate .addbot { font-size: .78em; color: var(--muted); border: 1px solid rgba(255,255,255,.14); }
 .seat.empty .plate .addbot:hover { color: var(--gold); border-color: var(--gold); }
+.plate .kickbot { position: absolute; top: -16px; right: -10px; z-index: 5; width: 22px; height: 22px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; font: 700 11px/1 system-ui, sans-serif; color: #fff; background: #8a2f2f; border: 1px solid rgba(255,255,255,.35);
+  cursor: pointer; touch-action: manipulation; }
+/* the visible dot is small so it never covers the name; the touch area around it is not */
+.plate .kickbot::after { content: ''; position: absolute; inset: -9px; }
+.plate .kickbot:hover, .plate .kickbot:active { background: #b53b3b; }
 .bottag { font-style: normal; font-size: .62em; font-weight: 700; letter-spacing: .04em; color: #0d1512; background: #8fb3c9;
   border-radius: 4px; padding: 1px 4px; margin-right: 4px; vertical-align: 1px; }
 .waiting.seatwait b { color: var(--gold); }
@@ -514,3 +520,20 @@ body.two-color .card.c, body.two-color .mini.c { color: var(--spade); }
 .btn.primary small { color: rgba(6, 32, 24, .75); }
 .btn.primary:disabled { opacity: .55; }
 .waiting ul.why { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 2px; color: var(--ink); }
+
+/* trainer: why this grade */
+.explain { display: grid; gap: 8px; margin-top: 6px; }
+.xb { border-left: 3px solid var(--info); padding: 1px 0 1px 9px; }
+.xb b { display: block; font-size: 12.5px; margin-bottom: 1px; }
+.xb p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink); }
+.xb.good { border-color: var(--good); } .xb.good b { color: var(--good); }
+.xb.warn { border-color: var(--small); } .xb.warn b { color: var(--small); }
+.xb.bad { border-color: var(--big); } .xb.bad b { color: var(--big); }
+.xb.info b { color: var(--muted); }
+.xtable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.xtable th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11px; padding: 0 4px 4px; }
+.xtable td { padding: 4px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.xtable th:nth-child(n+2), .xtable td:nth-child(n+2) { text-align: right; }
+.xtable tr.mine td { color: var(--accent); font-weight: 700; }
+.xtable td i { font-style: normal; font-size: 11px; }
+.faq { display: grid; gap: 10px; margin-top: 4px; }

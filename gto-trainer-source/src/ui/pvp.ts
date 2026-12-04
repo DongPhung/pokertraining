@@ -240,10 +240,13 @@ function seatHTML(v: TableView, s: PublicSeat | null, seat: number, slotIdx: num
     }
     felt.push(`<div class="dchip" style="left:${p.x}%;top:${p.y}%">D</div>`);
   }
+  // the host can remove a bot right from its seat (also mid-hand: it folds and leaves)
+  const kickBot = s.bot && v.you !== null && v.hostSeat === v.you && !s.leaving
+    ? `<button class="kickbot" data-act="pvp-kick" data-seat="${seat}" title="Bỏ bot ${escapeHTML(s.name)}" aria-label="Bỏ bot ${escapeHTML(s.name)}">✕</button>` : '';
   return `<div class="${cls}" style="left:${slot.x}%;top:${slot.y}%">
     ${top ? '' : labelSlot}
     <div class="cards">${cards}</div>
-    <div class="plate">${posTokenHTML(s.position, S().posColor)}
+    <div class="plate">${kickBot}${posTokenHTML(s.position, S().posColor)}
       <div class="nm">${s.isHost ? '<i class="crown" title="Chủ phòng">★</i>' : ''}${s.bot ? '<i class="bottag">BOT</i>' : ''}${escapeHTML(s.name)}</div>
       <div class="stk">${s.stack === 0 && s.allIn && v.phase === 'hand' ? 'All-in' : fmt(s.stack)}</div>${flags ? `<div class="flags">${flags}</div>` : ''}${timer}</div>
     ${top ? labelSlot : ''}

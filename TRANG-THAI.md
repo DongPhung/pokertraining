@@ -109,6 +109,18 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
 - Sửa 30/11/2026 (nhánh `pvp`, user muốn học chiến thuật bot): ở Giải đấu và Cash, hết ván là **lật bài mọi bot**, kể cả bot đã fold (ghế fold vẫn mờ), ở mọi ván bạn được chia bài. Cài đặt ⚙ mới "Lật bài bot khi hết ván": Mọi ván bạn được chia bài (mặc định) / Chỉ khi bạn chưa fold / Tắt (chỉ lật khi showdown). Không ảnh hưởng tab Bạn bè và Luyện. Đã thử bằng Chrome headless (fold preflop → 5 bot đều lật). 116 test pass.
 - Tiếp theo: P4 — lịch sử và phát lại ván trong phòng (bộ bài thay thế từ `handSummary`, ghế không lật hiện mặt sau).
 
+## Nhánh `pvp-kick-bot-trainer-explain` (từ `pvp`, 5/12/2026)
+- **Kick bot**: ghế bot hiện nút ✕ nhỏ ở góc cho chủ phòng (trước đây chỉ có "Bỏ bot" trong bảng Người chơi ở cuối trang). Bấm là bỏ bot ngay; giữa ván thì bot fold khi tới lượt và rời khi ván kết thúc. Luật bàn không đổi (`PvpTable.kick` vốn đã áp dụng cho bot); thêm `tests/pvpKickBot.test.ts` (waiting, giữa ván, đang tới lượt bot, bot đang nhường ghế, qua `Room`).
+- **Bàn phím Android tắt ngay khi chạm ô tên**: nguyên nhân là handler `resize` trong `main.ts` vẽ lại toàn bộ giao diện ở tab Bạn bè; bàn phím làm cửa sổ co lại nên ô nhập bị xoá và tạo lại. Sửa: bỏ qua `resize` khi đang gõ vào ô nhập, và `render()` giữ lại focus, chữ và vị trí con trỏ. Đã tái hiện trên bản cũ và kiểm chứng bản mới bằng Chrome headless giả lập điện thoại (chưa thử trên Android thật).
+- **Giải thích trainer** (`src/trainer/explain.ts`, `tests/explain.test.ts`):
+  - Mỗi quyết định được chấm có thêm: vì sao chuẩn/sai (EV mất mỗi 100 lần), con số của spot (pot, pot odds, equity cần để call, tay hiện có, SPR; preflop thì tay nằm top bao nhiêu %), equity thật của tay bạn so với range đối thủ (`HandModel.heroEquity`, chỉ pot 2 người sau flop), bảng so sánh các nước (tần suất GTO, EV chênh so với nước tốt nhất), giải thích chiến lược hỗn hợp, vì sao nên bet (value/bluff), độ tin cậy của lời giải (flop dữ liệu giải trước tính theo nhóm tay; solver lúc chơi có độ lệch Nash và sai số bb; cảnh báo khi giải chưa hội tụ).
+  - Khi equity thô và solver mâu thuẫn (đủ pot odds mà solver vẫn fold, hoặc ngược lại) có giải thích equity realization.
+  - Sau khi ván kết thúc: so kết quả ván với chất lượng quyết định (thắng nhưng sai, thua nhưng đúng). Cũng hiện trong tab Xem lại (dùng `heroNet` của ván).
+  - Nút "Vì sao trainer chấm vậy?" mở FAQ (thắng vẫn bị sai nặng, call thua vẫn đúng, chiến lược hỗn hợp, ý nghĩa "mất x bb", khi nào không nên tin điểm).
+  - Dữ liệu mới lưu cùng lịch sử: `facts`, `advice.equity`, `advice.quality` (đều tuỳ chọn, bản ghi cũ vẫn đọc được).
+  - Không đổi cách chấm hay ngưỡng, chỉ giải thích. Giới hạn: preflop chưa có equity; pot nhiều người không có giải thích vì không chấm.
+- 143 test pass. `gto-trainer.html` và `gto-trainer-pwa/` đã build lại.
+
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.
 - Postflop: trong lời giải flop, turn chỉ có 1 size và river không cược (tính theo equity), nên tay mạnh có xu hướng dồn tiền sớm hơn thực tế: BTN (sau khi BB check) overbet 125% ở flop khá nhiều: 15–26% trên các flop mẫu đã xem, 26% trên A-K-7 rainbow. Chênh EV giữa các size thường chỉ 1–2% pot. Đã thử thêm một vòng cược river "mù" (trước lá river): chậm gấp ~3 lần mà không bớt overbet rõ, nên chưa dùng.

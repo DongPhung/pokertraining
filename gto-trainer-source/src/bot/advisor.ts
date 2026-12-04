@@ -40,6 +40,10 @@ export interface Advice {
   handClass: number;
   /** true when the answer is an exact equilibrium of its (push/fold) model */
   exact?: boolean;
+  /** hero's chance to win at showdown vs the opponent's tracked range (heads-up postflop, hero only) */
+  equity?: number;
+  /** where a postflop answer comes from, and how rough it is (conv = Nash gap as a share of the pot) */
+  quality?: { kind: 'solve' | 'book'; iters?: number; conv?: number; potBB?: number };
 }
 
 export interface AdvisorCtx {
