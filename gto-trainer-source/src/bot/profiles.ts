@@ -1,5 +1,6 @@
 import { STRENGTH_PCT } from '../gto/equity';
 import type { Advice, AdviceOption } from './advisor';
+import { bendFreqs } from './profileBend';
 
 export type Profile = 'gto' | 'nit' | 'station' | 'maniac';
 
@@ -62,29 +63,7 @@ export function profileCall5(p: Profile, gto: Float64Array): Float64Array {
 /** Postflop: bend an advice's frequencies toward a profile's tendencies (used for bots). */
 export function profilePostflop(adv: Advice, p: Profile): Advice {
   if (p === 'gto') return adv;
-  const opts: AdviceOption[] = adv.options.map(o => ({ ...o }));
-  const get = (k: string) => opts.filter(o => o.key === k);
-  const sum = (os: AdviceOption[]) => os.reduce((a, o) => a + o.freq, 0);
-  const move = (from: AdviceOption[], to: AdviceOption[], share: number) => {
-    if (!from.length || !to.length) return;
-    let moved = 0;
-    for (const o of from) { const d = o.freq * share; o.freq -= d; moved += d; }
-    const tot = sum(to);
-    for (const o of to) o.freq += tot > 0 ? moved * (o.freq / tot) : moved / to.length;
-  };
-  const fold = get('fold'), check = get('check'), call = get('call');
-  const aggr = opts.filter(o => o.key === 'bet' || o.key === 'raise' || o.key === 'allin');
-  const facing = fold.length > 0;
-  const biggest = aggr.length ? [aggr.reduce((a, b) => ((b.action.to ?? 0) > (a.action.to ?? 0) ? b : a))] : [];
-  if (p === 'station') {
-    if (facing) { move(fold, call, 0.75); move(aggr, call, 0.8); }
-    else move(aggr, check, 0.45);
-  } else if (p === 'nit') {
-    if (facing) { move(call, fold, 0.45); move(aggr, fold, 0.5); }
-    else move(aggr, check, 0.45);
-  } else {
-    if (facing) { move(fold, call, 0.6); move(call, biggest, 0.35); }
-    else move(check, biggest.length ? biggest : aggr, 0.6);
-  }
+  const f = bendFreqs(p, adv.options.map(o => o.key), adv.options.map(o => o.action.to ?? 0), adv.options.map(o => o.freq));
+  const opts: AdviceOption[] = adv.options.map((o, i) => ({ ...o, freq: f[i] }));
   return { ...adv, options: opts };
 }

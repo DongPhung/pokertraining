@@ -1,6 +1,7 @@
 import { evaluate } from '../engine/evaluator';
 import { icm } from './icm';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS } from './combos';
+import { bendFreqs, type BendProfile } from '../bot/profileBend';
 
 /**
  * Heads-up flop/turn/river solver (Discounted CFR, vectorized over hand combos) with ICM utilities.
@@ -109,6 +110,21 @@ type Node = DNode | CNode | TNode | ENode;
 interface BoardInfo { rank: [Int32Array, Int32Array]; order: [Int32Array, Int32Array]; valid: [Uint8Array, Uint8Array] }
 
 export type PathStep = { a: number } | { card: number };
+/** A bot's strategy locked in the solver: player index and profile. */
+export interface SolverLock { p: 0 | 1; profile: BendProfile }
+/** How a bot answers a hero action: share of fold / call (or check) / raise over its range. */
+export interface ExploitAnswer { fold: number; call: number; raise: number }
+export interface ExploitInfo {
+  player: 0 | 1;
+  acts: PFAct[];
+  /** combo → value of each action vs the locked bot, hero playing the best response afterwards */
+  evs: Record<number, number[]>;
+  /** per action: the bot's answer if it is the bot's turn next (locked and as GTO), else null */
+  answers: ({ lock: ExploitAnswer; gto: ExploitAnswer } | null)[];
+  /** bot's range at the node (1326 weights): as it really plays (locked) and as GTO would have it */
+  botReach: Float64Array;
+  botReachGto: Float64Array;
+}
 type Street = 'flop' | 'turn' | 'river';
 
 export interface NodeInfo {
@@ -699,6 +715,123 @@ export class PostflopSolver {
     return v;
   }
 
+  // ---------------- node-locking (exploit) ----------------
+  /** one player's strategy replaced by its average strategy bent toward a bot profile */
+  private lock: SolverLock | null = null;
+  private lockMemo = new Map<DNode, Float64Array[]>();
+  private withLock<T>(lock: SolverLock, f: () => T): T {
+    const prev = this.lock;
+    this.lock = lock;
+    this.lockMemo.clear();
+    try { return f(); } finally { this.lock = prev; this.lockMemo.clear(); }
+  }
+  /** Strategy a decision node is played with in evaluations: the average strategy, or the locked one. */
+  private policy(node: DNode): Float64Array[] {
+    const L = this.lock;
+    if (!L || L.profile === 'gto' || node.p !== L.p) return this.strategy(node, true);
+    let s = this.lockMemo.get(node);
+    if (s) return s;
+    s = this.strategy(node, true);
+    const kinds = node.acts.map(a => a.kind), sizes = node.acts.map(a => a.chips);
+    const n = this.pl[node.p].n, nA = node.acts.length, f = new Array<number>(nA);
+    for (let i = 0; i < n; i++) {
+      for (let a = 0; a < nA; a++) f[a] = s[a][i];
+      const b = bendFreqs(L.profile, kinds, sizes, f);
+      for (let a = 0; a < nA; a++) s[a][i] = b[a];
+    }
+    this.lockMemo.set(node, s);
+    return s;
+  }
+
+  /**
+   * Best response of the player to act at `path` against an opponent locked to a bot profile.
+   * Reaches along the path follow the locked strategy for the bot (average strategy for the other player);
+   * below the node the bot keeps playing its locked strategy and the player to act plays the best response.
+   * Returns, for each requested combo, the value of every action (same units as `query().evFor`), and
+   * for the first requested combo how the bot answers each action (fold/call/raise share, locked vs GTO)
+   * and the bot's range at the node (locked and GTO, 1326 weights) for equity comparisons.
+   */
+  exploit(path: PathStep[], lockP: 0 | 1, profile: BendProfile, combos: number[], opts: { cards?: number } = {}): ExploitInfo | null {
+    const gtoReach = this.reaches(path);
+    if (!gtoReach) return null;
+    // chance nodes below: an evenly spread subset of the cards keeps the query fast (default: 16 river cards
+    // in turn solves, 24 turn cards in flop solves; river solves have no chance node)
+    const nCards = opts.cards ?? (this.inFlop ? 24 : 16);
+    const nb = this.spot.board.length + path.filter(st => 'card' in st).length;
+    if (nb < 5 && nCards < 52 - nb - 4) {
+      const board = new Set(this.spot.board);
+      for (const st of path) if ('card' in st) board.add(st.card);
+      const cards: number[] = [];
+      for (let c = 0; c < 52; c++) if (!board.has(c)) cards.push(c);
+      const step = cards.length / nCards;
+      this.evalCards = new Set(Array.from({ length: nCards }, (_, i) => cards[Math.floor(i * step + step / 2)]));
+    }
+    try { return this.exploitAt(path, lockP, profile, combos, gtoReach); } finally { this.evalCards = null; }
+  }
+
+  private exploitAt(path: PathStep[], lockP: 0 | 1, profile: BendProfile, combos: number[], gtoReach: [Float64Array, Float64Array]): ExploitInfo | null {
+    return this.withLock({ p: lockP, profile }, () => {
+      let node: Node = this.root;
+      const r: [Float64Array, Float64Array] = [this.rootReach(0), this.rootReach(1)];
+      for (const st of path) {
+        if ('card' in st) {
+          if (node.k !== 1) return null;
+          const ci = node.cards.indexOf(st.card);
+          if (ci < 0) return null;
+          r[0] = this.maskCard(r[0], 0, st.card); r[1] = this.maskCard(r[1], 1, st.card);
+          node = node.ch[ci];
+        } else {
+          if (node.k !== 0) return null;
+          const sig = this.policy(node)[st.a];
+          if (!sig) return null;
+          for (let i = 0; i < r[node.p].length; i++) r[node.p][i] *= sig[i];
+          node = node.ch[st.a];
+        }
+      }
+      if (node.k !== 0 || node.p === lockP) return null;
+      const dn = node, q = dn.p, o = lockP;
+      const P = this.pl[q], O = this.pl[o];
+      const comp = this.compat(q, r[o], dn.board);
+      const vals = dn.ch.map(c => {
+        const v = this.evalTree(c, q, r[o], true);
+        for (let i = 0; i < v.length; i++) v[i] = comp[i] > 0 ? v[i] / comp[i] : 0;
+        return v;
+      });
+      const evs: Record<number, number[]> = {};
+      for (const c of combos) { const i = P.byCombo[c]; if (i >= 0) evs[c] = vals.map(v => v[i]); }
+      // how the bot answers each action of the hero combo (card removal: bot combos sharing a card are out)
+      const hero = combos[0];
+      const blocked = (k: number) => hero !== undefined && (COMBO_C1[k] === COMBO_C1[hero] || COMBO_C1[k] === COMBO_C2[hero] || COMBO_C2[k] === COMBO_C1[hero] || COMBO_C2[k] === COMBO_C2[hero]);
+      const gtoO = new Float64Array(O.n);
+      for (let i = 0; i < O.n; i++) gtoO[i] = gtoReach[o][O.idx[i]];
+      const answer = (child: Node, reach: Float64Array, locked: boolean): ExploitAnswer | null => {
+        if (child.k !== 0 || child.p !== o) return null;
+        const sig = locked ? this.policy(child) : this.strategy(child, true);
+        const out = { fold: 0, call: 0, raise: 0 };
+        let tot = 0;
+        for (let i = 0; i < O.n; i++) {
+          const w = reach[i];
+          if (!(w > 0) || blocked(O.idx[i])) continue;
+          tot += w;
+          child.acts.forEach((a, ai) => {
+            const x = w * sig[ai][i];
+            if (a.kind === 'fold') out.fold += x;
+            else if (a.kind === 'call' || a.kind === 'check') out.call += x;
+            else out.raise += x;
+          });
+        }
+        if (!(tot > 0)) return null;
+        return { fold: out.fold / tot, call: out.call / tot, raise: out.raise / tot };
+      };
+      const answers = dn.ch.map(c => {
+        const lockA = answer(c, r[o], true), gtoA = answer(c, gtoO, false);
+        return lockA && gtoA ? { lock: lockA, gto: gtoA } : null;
+      });
+      const toFull = (x: Float64Array) => { const out = new Float64Array(NUM_COMBOS); for (let i = 0; i < O.n; i++) out[O.idx[i]] = x[i]; return out; };
+      return { player: q, acts: dn.acts, evs, answers, botReach: toFull(r[o]), botReachGto: gtoReach[o] };
+    });
+  }
+
   /** chance cards evaluated in evalTree (null = all); flop exploitability uses a fixed subset */
   private evalCards: Set<number> | null = null;
   /** Value of the tree for p under average strategies (or best response if br). brLen: BR only at boards of that length. */
@@ -729,7 +862,7 @@ export class PostflopSolver {
       }
       return v;
     }
-    const sig = this.strategy(node, true);
+    const sig = this.policy(node);
     const nA = node.acts.length;
     if (node.p === p) {
       const useBr = br && (!brLen || node.board.length === brLen);
@@ -776,8 +909,12 @@ export class PostflopSolver {
     }
   }
 
-  /** Both players' reach (1326 weights) at the end of `path` under the average strategies. */
-  reaches(path: PathStep[]): [Float64Array, Float64Array] | null {
+  /**
+   * Both players' reach (1326 weights) at the end of `path` under the average strategies
+   * (with `lock`: that player's strategy bent toward a bot profile, as the bot really plays).
+   */
+  reaches(path: PathStep[], lock?: SolverLock | null): [Float64Array, Float64Array] | null {
+    if (lock && lock.profile !== 'gto') return this.withLock(lock, () => this.reaches(path));
     let node: Node = this.root;
     const r: [Float64Array, Float64Array] = [this.rootReach(0), this.rootReach(1)];
     for (const st of path) {
@@ -789,7 +926,7 @@ export class PostflopSolver {
         node = node.ch[ci];
       } else {
         if (node.k !== 0) return null;
-        const sig = this.strategy(node, true)[st.a];
+        const sig = this.policy(node)[st.a];
         if (!sig) return null;
         for (let i = 0; i < r[node.p].length; i++) r[node.p][i] *= sig[i];
         node = node.ch[st.a];

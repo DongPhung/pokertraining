@@ -15,6 +15,7 @@ import { simulateCash } from '../sim/cashSim';
 import type { AdvisorCtx } from '../bot/advisor';
 import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
 import { explainDecision, EXPLAIN_FAQ, type ExplainInput, type Outcome } from '../trainer/explain';
+import { exploitLesson, PROFILE_SHORT } from '../trainer/exploitLesson';
 import { escapeHTML } from './shared';
 import { className, classOf } from '../gto/handclass';
 import { icm } from '../gto/icm';
@@ -110,7 +111,7 @@ const isCashDrill = () => S.mode === 'drill' && S.drillKind.startsWith('cash');
 /** Advisor context for the current mode (cash adds the solver depth and each seat's profile). */
 function ctxNow(): AdvisorCtx {
   if (S.mode === 'cash' && S.cash) {
-    return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat } };
+    return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat, exploit: S.set.exploit !== 'off' } };
   }
   if (isCashDrill()) return { payouts: [1], rng, cash: { depth: S.drillCfg.cashDepth, profiles: S.names.map(() => 'gto' as Profile), hero: S.heroSeat } };
   return { payouts: payoutsNow(), rng };
@@ -206,16 +207,25 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
     // hero: how often the real hand wins vs the opponent's range, for the explanation
     if (a && seat === S.heroSeat && h.street > 0) {
       try { const e = m.heroEquity(seat); if (e !== null) a = { ...a, equity: e }; } catch (e) { console.error(e); }
+      // best response vs the bot locked to its profile (cash, heads-up, solved spot)
+      if (S.mode === 'cash' && S.set.exploit !== 'off') {
+        try {
+          const x = await m.exploitFor(seat, a);
+          // equity vs the bot's range at this very node (as GTO would have it) is more precise than the
+          // street-start range; the lesson shows it next to the equity vs the range the bot really has
+          if (x) a = { ...a, exploit: x, ...(x.eqGto !== undefined ? { equity: x.eqGto } : {}) };
+        } catch (e) { console.error(e); }
+      }
     }
   }
   if (!a) a = advise(h, seat, ctxNow());
   // cash bots bend postflop play toward their profile
   if (S.mode === 'cash' && S.cash && seat !== S.heroSeat && h.street > 0) a = profilePostflop(a, S.cash.table.seats[seat].profile as Profile);
   // hero postflop in cash: rule-based exploit note against the non-GTO opponents still in the pot
-  if (S.mode === 'cash' && S.cash && seat === S.heroSeat && h.street > 0) {
+  if (S.mode === 'cash' && S.cash && seat === S.heroSeat && h.street > 0 && !a.exploit) {
     const opp = S.cash.table.seats.map((x, i) => ({ x, i })).filter(o => o.i !== seat && !h.folded[o.i] && o.x.profile !== 'gto');
     if (opp.length) {
-      a = { ...a, exploit: { label: '', key: '', gain: 0, evs: [], note: '(ước lượng) ' + opp.map(o => `Trước ${o.x.name} [${PROFILE_INFO[o.x.profile as Profile].short}]: ${PROFILE_INFO[o.x.profile as Profile].exploit}`).join(' ') } };
+      a = { ...a, exploit: { label: '', key: '', gain: 0, evs: [], kind: 'rule', note: '(ước lượng) ' + opp.map(o => `Trước ${o.x.name} [${PROFILE_INFO[o.x.profile as Profile].short}]: ${PROFILE_INFO[o.x.profile as Profile].exploit}`).join(' ') } };
     }
   }
   return a;
@@ -300,7 +310,7 @@ function heroAct(a: Action) {
   if ((S.set.trainer && isPlay()) || S.mode === 'drill') {
     const adv = S.advice ?? advise(h, S.heroSeat, ctxNow());
     const handNo = S.mode === 'tour' ? (S.t!.handNo + 1) : S.mode === 'cash' && S.cash ? S.cash.table.handNo + 1 : S.history.length + 1;
-    const fb = gradeDecision(h, S.heroSeat, a, adv, handNo);
+    const fb = gradeDecision(h, S.heroSeat, a, adv, handNo, S.mode === 'cash' && S.set.exploit === 'grade' ? 'exploit' : 'gto');
     S.lastFeedback = fb;
     S.fbHand = h;
     S.history.unshift(fb);
@@ -966,14 +976,28 @@ function sizePresets(h: Hand): { label: string; to: number }[] {
   return list.filter((p, i) => list.findIndex(q => q.to === p.to) === i);
 }
 
-function adviceHTML(a: Advice, heroClass: number): string {
+function adviceHTML(a: Advice, heroClass: number, withLesson = true): string {
   const best = a.options.reduce((m, o) => (o.freq > m.freq ? o : m), a.options[0]);
   const u = unitOf(a);
   const ex = a.exploit;
   return `<div class="strat">${a.options.map(o => `<span class="${o === best ? 'best' : ''}">${o.label} ${(o.freq * 100).toFixed(0)}%${o.ev !== undefined ? ` · ${fmtEV(o.ev, u)}` : ''}</span>`).join('')}</div>
     <div class="m" style="margin-top:6px">${a.source === 'solver' ? 'Solver · ' : ''}${a.note}</div>
-    ${ex ? `<div class="exploit"><b>Khai thác:</b> ${ex.note}${ex.evs.length ? `<div class="m">EV trước đội hình bàn: ${ex.evs.map(e => `${e.label} ${fmtEV(e.ev, 'bb')}`).join(' · ')}</div>` : ''}</div>` : ''}
+    ${ex ? exploitHTML(a, withLesson) : ''}
     ${a.layers ? gridHTML(a.layers, heroClass, a.restLabel ?? 'Fold', a.present) : ''}`;
+}
+
+/** Exploit part of an advice: lesson (postflop best response), EV of each action vs the bot(s), or the rule of thumb. */
+function exploitHTML(a: Advice, withLesson = true): string {
+  const ex = a.exploit!;
+  if (ex.kind === 'postflop' && ex.optEvs) {
+    const lesson = withLesson ? exploitLesson(a.options, ex) : null;
+    const name = PROFILE_SHORT[ex.profile ?? ''] ?? 'bot';
+    const best = Math.max(...ex.optEvs);
+    return `<div class="exploit"><b>Khai thác ${escapeHTML(name)}${lesson ? `: ${escapeHTML(lesson.head)}` : ''}</b>
+      ${lesson ? `<div>${escapeHTML(lesson.text)}</div>` : ''}
+      <div class="m">EV trước ${escapeHTML(name)}: ${a.options.map((o, i) => `<span class="${ex.optEvs![i] === best ? 'xbest' : ''}">${escapeHTML(o.label)} ${fmtEV(ex.optEvs![i], 'bb')}</span>`).join(' · ')}</div></div>`;
+  }
+  return `<div class="exploit"><b>Khai thác:</b> ${ex.note}${ex.evs.length ? `<div class="m">EV trước đội hình bàn: ${ex.evs.map(e => `${e.label} ${fmtEV(e.ev, 'bb')}`).join(' · ')}</div>` : ''}</div>`;
 }
 
 function gridHTML(layers: GridLayer[], me: number, rest = 'Fold', present?: Float64Array): string {
@@ -1091,12 +1115,12 @@ function trainerHTML(): string {
   const fbHTML = fb ? `<div class="fb ${fb.grade}">
       <div class="t">${fb.title}</div>
       <div class="m">Ván ${fb.handNo} · ${STREET_NAMES[fb.street]} · ${fb.position} · ${fb.handName} · bạn chọn <b>${fb.chosen}</b></div>
-      ${explainHTML({ grade: fb.grade, evLoss: fb.evLoss, chosen: fb.chosen, street: fb.street, advice: fb.advice, facts: fb.facts }, liveOutcome())}
-      ${adviceHTML(fb.advice, fb.advice.handClass)}
+      ${explainHTML({ grade: fb.grade, evLoss: fb.evLoss, chosen: fb.chosen, street: fb.street, advice: fb.advice, facts: fb.facts, basis: fb.basis }, liveOutcome())}
+      ${adviceHTML(fb.advice, fb.advice.handClass, false)}
     </div>` : `<div class="empty">Chưa có quyết định nào. Mỗi lần bạn hành động, trainer sẽ chấm ở đây.</div>`;
   const cashView = S.mode === 'cash' || isCashDrill();
   const st = cashView ? S.statsBB : S.stats;
-  const hist = S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
+  const hist = S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.basis ? 'Khai thác chuẩn' : f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
   return `<div class="panel"><h3><span class="grow">Trainer</span></h3>
     <div style="display:grid;gap:10px">${hint}${fbHTML}${faqHTML()}</div></div>
     <div class="panel"><h3>Phiên luyện</h3>
@@ -1177,6 +1201,8 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>
       <div class="note">${treeNote()}</div>
       <div class="cfg-row"><span>Solver flop (pot 2 người)</span>${sel('flop', [['auto', 'Tự động: dữ liệu giải trước, không có thì giải lúc chơi'], ['book', 'Chỉ dữ liệu giải trước (không chờ)'], ['solve', 'Luôn giải lúc chơi'], ['off', 'Tắt (policy theo equity như cũ)']], st.flop)}</div>
+      <div class="cfg-row"><span>Khai thác bot (Cash)</span>${sel('exploit', [['grade', 'Tính và chấm theo khai thác'], ['show', 'Tính nhưng chấm theo GTO'], ['off', 'Tắt (chỉ gợi ý theo quy tắc)']], st.exploit)}</div>
+      <div class="note">Gặp bot Nit / Station / Maniac trong pot 2 người, solver khoá chiến lược của bot theo đúng kiểu của nó rồi tìm nước lời nhất cho bạn ở flop, turn, river: khi nào bluff nhiều hơn, bỏ bluff, value bet mỏng, bắt bluff hay fold. Trainer hiện thêm cột Khai thác. Chấm theo khai thác áp dụng cả preflop (khoá cả bàn). Khi Solver flop là Tự động, flop gặp bot lệch được giải lúc chơi (chờ ~3 giây) thay vì dùng dữ liệu giải trước.</div>
       <div class="note">Dữ liệu giải trước có cho cash 100bb (70–140bb): pot mở đơn CO/BTN, UTG/HJ, SB vs BB và pot 3bet (blind 3bet vs CO/BTN, 3bet có vị trí), trên 29 flop mẫu, chiến lược theo nhóm tay. Spot khác (giải đấu, stack khác, vị trí khác) được giải lúc chơi, chờ khoảng 3 giây. Trong lời giải flop, turn chỉ có 1 size và river không cược (tính theo equity); turn và river được giải lại đầy đủ khi lá ra.</div>
       <div class="cfg-row"><span>Hiển thị</span><div class="cfg-kinds">${ck('fourColor', st.fourColor, 'Bộ bài 4 màu')}${ck('ffFold', st.ffFold, 'Tua nhanh khi bạn đã fold')}${ck('vibrate', st.vibrate, 'Rung khi tới lượt (điện thoại)')}${ck('posColor', st.posColor, 'Tô màu vị trí')}${ck('actionFx', st.actionFx, 'Hiệu ứng hành động')}</div></div>
     </div>
@@ -1274,8 +1300,8 @@ function storedFbHTML(f: StoredFeedback, rec?: HandRecord): string {
   return `<div class="fb ${f.grade}">
     <div class="t">${f.title}</div>
     <div class="m">${STREET_NAMES[f.street]} · ${f.position} · ${f.handName} · bạn chọn <b>${f.chosen}</b> · ${f.category}</div>
-    ${explainHTML({ grade: f.grade, evLoss: f.evLoss, chosen: f.chosen, street: f.street, advice: adv, facts: f.facts }, outcome)}
-    ${adviceHTML(adv, adv.handClass)}
+    ${explainHTML({ grade: f.grade, evLoss: f.evLoss, chosen: f.chosen, street: f.street, advice: adv, facts: f.facts, basis: f.basis }, outcome)}
+    ${adviceHTML(adv, adv.handClass, false)}
   </div>`;
 }
 
@@ -1292,8 +1318,12 @@ function explainHTML(inp: ExplainInput, outcome: Outcome | null): string {
   const ex = explainDecision(inp, outcome);
   const unit = inp.advice.unit === 'bb' ? 'bb' : '$';
   const showTable = ex.rows.length > 1 && ex.rows.some(r => r.gap !== null);
-  const table = showTable ? `<table class="xtable"><thead><tr><th>Nước đi</th><th>GTO chơi</th><th>EV so với nước tốt nhất</th></tr></thead><tbody>${ex.rows.map(r =>
-    `<tr class="${r.mine ? 'mine' : ''}"><td>${escapeHTML(r.label)}${r.mine ? ' <i>◀ bạn</i>' : ''}</td><td>${Math.round(r.freq * 100)}%</td><td>${r.gap === null ? '–' : r.best ? 'tốt nhất' : '−' + fmtLoss(r.gap, unit)}</td></tr>`).join('')}</tbody></table>` : '';
+  const xcol = ex.rows.some(r => r.xGap !== null);
+  const gapTxt = (g: number | null, best: boolean) => (g === null ? '–' : best ? 'tốt nhất' : '−' + fmtLoss(g, unit));
+  const xh = xcol ? `<th>Khai thác${inp.basis === 'exploit' ? ' (chấm)' : ''}</th>` : '';
+  const table = showTable ? `<table class="xtable"><thead><tr><th>Nước đi</th><th>GTO chơi</th><th>EV GTO${xcol && inp.basis !== 'exploit' ? ' (chấm)' : ''}</th>${xh}</tr></thead><tbody>${ex.rows.map(r =>
+    `<tr class="${r.mine ? 'mine' : ''}"><td>${escapeHTML(r.label)}${r.mine ? ' <i>◀ bạn</i>' : ''}</td><td>${Math.round(r.freq * 100)}%</td><td>${gapTxt(r.gap, r.best)}</td>${xcol ? `<td class="${r.xBest ? 'xbest' : ''}">${gapTxt(r.xGap, r.xBest)}</td>` : ''}</tr>`).join('')}</tbody></table>
+    ${xcol ? '<div class="note">EV GTO: giả định đối thủ chơi cân bằng. Khai thác: đối thủ chơi đúng kiểu bot của nó, bạn chọn nước lời nhất ở mọi bước sau.</div>' : ''}` : '';
   const blocks = ex.blocks.map(b => `<div class="xb ${b.tone}"><b>${escapeHTML(b.head)}</b><p>${escapeHTML(b.text)}</p></div>`).join('');
   return `<div class="explain">${blocks}${table}</div>`;
 }

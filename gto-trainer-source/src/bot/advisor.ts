@@ -19,6 +19,34 @@ export interface AdviceOption {
   ev?: number; // $ prize-pool fraction (0..1) when solver-based
 }
 
+/** How a bot answers one of your actions: share of its range that folds / calls (or checks) / raises (or bets). */
+export interface BotAnswer { fold: number; call: number; raise: number }
+
+/** Best response vs the bots (cash, hero only). */
+export interface ExploitAdvice {
+  label: string;
+  key: string;
+  /** EV of the best exploit action minus EV of the GTO action, both vs the bot(s) */
+  gain: number;
+  note: string;
+  evs: { label: string; ev: number }[];
+  /** preflop: node-lock vs the whole table; postflop: best response vs the locked bot; rule: rule of thumb only */
+  kind?: 'preflop' | 'postflop' | 'rule';
+  /** profile of the bot (postflop heads-up) */
+  profile?: string;
+  /** EV vs the bot(s) aligned with the advice's options (when it can grade) */
+  optEvs?: number[];
+  /** postflop, per option: how the bot answers it as it plays (lock) and as GTO would */
+  answers?: ({ lock: BotAnswer; gto: BotAnswer } | null)[];
+  /** postflop, per option: chips the bet/raise adds, in bb (0 otherwise) */
+  addBB?: number[];
+  potBB?: number;
+  toCallBB?: number;
+  /** your showdown equity vs the bot's range at this spot as it really plays, and if it played GTO */
+  eqLock?: number;
+  eqGto?: number;
+}
+
 export interface GridLayer { label: string; color: string; freq: Float64Array }
 
 export interface Advice {
@@ -28,7 +56,7 @@ export interface Advice {
   unit?: '$' | 'bb';
   game?: 'tour' | 'cash';
   /** best response against the bots' profiles (cash, hero only) */
-  exploit?: { label: string; key: string; gain: number; note: string; evs: { label: string; ev: number }[] };
+  exploit?: ExploitAdvice;
   /** label for the remainder in the strategy grid (default Fold) */
   restLabel?: string;
   /** per-class presence in the acting player's range (cells with 0 are dimmed) */

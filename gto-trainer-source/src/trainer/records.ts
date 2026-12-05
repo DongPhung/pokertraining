@@ -18,6 +18,8 @@ export interface StoredFeedback {
   unit?: '$' | 'bb';
   facts?: DecisionFacts;
   advice: StoredAdvice;
+  /** graded against the EV vs the bots (exploit) instead of GTO */
+  basis?: 'exploit';
 }
 
 export interface StoredAdvice {
@@ -30,7 +32,7 @@ export interface StoredAdvice {
   options: { key: string; label: string; freq: number; ev?: number }[];
   unit?: '$' | 'bb';
   game?: 'tour' | 'cash';
-  exploit?: { label: string; key: string; gain: number; note: string; evs: { label: string; ev: number }[] };
+  exploit?: Advice['exploit'];
   layers?: { label: string; color: string; freq: number[] }[];
   present?: number[];
   equity?: number;
@@ -78,12 +80,17 @@ export const CATEGORIES = [
   'Cash: flop (HU)',
   'Cash: turn (HU)',
   'Cash: river (HU)',
+  'Cash khai thác: preflop',
+  'Cash khai thác: flop',
+  'Cash khai thác: turn',
+  'Cash khai thác: river',
 ];
 export const isCashCategory = (c: string) => c.startsWith('Cash');
 
 export function categoryOfFeedback(f: Feedback): string {
   const a = f.advice;
   if (a.source !== 'solver') return 'Ước lượng';
+  if (f.basis === 'exploit') return `Cash khai thác: ${['preflop', 'flop', 'turn', 'river'][f.street] ?? 'river'}`;
   switch (a.kind) {
     case 'rfi': return 'Cash: RFI';
     case 'vsOpen': return 'Cash: đối mặt open';
@@ -109,7 +116,7 @@ export function storeFeedback(f: Feedback, decisionIdx: number): StoredFeedback 
   return {
     decisionIdx, handNo: f.handNo, street: f.street, handName: f.handName, position: f.position, chosen: f.chosen,
     grade: f.grade, title: f.title, detail: f.detail, evLoss: f.evLoss, category: categoryOfFeedback(f), unit: a.unit,
-    facts: f.facts,
+    facts: f.facts, ...(f.basis ? { basis: f.basis } : {}),
     advice: {
       source: a.source, kind: a.kind, note: a.note, exact: a.exact, restLabel: a.restLabel, handClass: a.handClass,
       unit: a.unit, game: a.game, exploit: a.exploit,
@@ -236,8 +243,10 @@ export interface Settings {
   actionFx: boolean; // action label pop + chips sliding into the pot
   tree: 'auto' | 'compact' | 'full'; // turn/river bet tree (auto: by device speed)
   flop: 'auto' | 'book' | 'solve' | 'off'; // heads-up flop: pre-solved data / solve at the table / equity policy
+  /** cash: best response vs the bots postflop (grade: grade against it; show: show it, grade GTO; off: neither, no extra flop solves) */
+  exploit: 'grade' | 'show' | 'off';
   revealBots: 'dealt' | 'stayed' | 'off'; // tour/cash: flip every bot's hole cards once the hand ends (dealt: any hand the hero is dealt into; stayed: only if the hero didn't fold)
 }
-export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto', flop: 'auto', revealBots: 'dealt' };
+export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto', flop: 'auto', exploit: 'grade', revealBots: 'dealt' };
 export function loadSettings(): Settings { return { ...DEFAULT_SETTINGS, ...load<Partial<Settings>>(KEY_SET, {}) }; }
 export function saveSettings(s: Settings) { save(KEY_SET, s); }

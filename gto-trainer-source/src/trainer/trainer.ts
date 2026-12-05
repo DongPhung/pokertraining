@@ -37,6 +37,8 @@ export interface Feedback {
   evLoss: number; // $ (prize pool units)
   advice: Advice;
   facts?: DecisionFacts;
+  /** graded against the EV vs the bots (best response) instead of GTO */
+  basis?: 'exploit';
 }
 
 export interface SessionStats {
@@ -89,7 +91,14 @@ export function decisionFacts(h: Hand, seat: number, advice: Advice): DecisionFa
   return facts;
 }
 
-export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, handNo: number): Feedback {
+/** EVs to grade with: vs the bots when asked and available (aligned with the options), else null (GTO). */
+export function exploitEVs(advice: Advice, basis: 'gto' | 'exploit'): number[] | null {
+  const x = advice.exploit?.optEvs;
+  if (basis !== 'exploit' || advice.source !== 'solver' || !x || x.length !== advice.options.length || !x.every(Number.isFinite)) return null;
+  return x;
+}
+
+export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, handNo: number, basis: 'gto' | 'exploit' = 'gto'): Feedback {
   const key = matchOption(h, a);
   const handName = className(advice.handClass);
   const position = h.positionNames()[seat];
@@ -104,7 +113,9 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
     const scale = isBB ? 1 : PRIZE_POOL;
     const fmtU = (x: number) => (isBB ? `${x >= 0 ? '' : '-'}${Math.abs(x).toFixed(2)}bb` : fmt$(x));
     const [tGood, tMixed, tSmall] = isBB ? [0.05, 0.25, 1] : [0.1, 0.5, 2];
-    const best = advice.options.reduce((m, o) => Math.max(m, o.ev ?? -Infinity), -Infinity);
+    const xEVs = exploitEVs(advice, basis);
+    const evOf = (o: Advice['options'][number]) => (xEVs ? xEVs[advice.options.indexOf(o)] : o.ev);
+    const best = advice.options.reduce((m, o) => Math.max(m, evOf(o) ?? -Infinity), -Infinity);
     const strat = advice.options.map(o => `${o.label} ${(o.freq * 100).toFixed(0)}%`).join(' · ');
     const evs = advice.options.map(o => `${o.label} ${fmtU((o.ev ?? 0) * scale)}`).join(' · ');
     const exploit = advice.exploit ? ` Khai thác: ${advice.exploit.note}` : '';
@@ -115,13 +126,15 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
         detail: `Bạn chọn ${chosenLabel}. Mô hình chỉ có: ${strat}. EV: ${evs}.${exploit}`,
       };
     }
-    const loss = Math.max(0, (best - (chosenOpt.ev ?? best)) * scale);
+    const loss = Math.max(0, (best - (evOf(chosenOpt) ?? best)) * scale);
     let grade: Grade;
     if (loss < tGood) grade = 'good';
     else if (loss < tMixed) grade = 'mixed';
     else if (loss < tSmall) grade = 'small';
     else grade = 'big';
-    const title = grade === 'good' ? (advice.exact ? GRADE_TEXT.good : 'Khớp solver') : `${GRADE_TEXT[grade]}: mất ${fmtU(loss)}`;
+    const title = xEVs
+      ? (grade === 'good' ? 'Khai thác chuẩn' : `${GRADE_TEXT[grade]} (khai thác): mất ${fmtU(loss)}`)
+      : grade === 'good' ? (advice.exact ? GRADE_TEXT.good : 'Khớp solver') : `${GRADE_TEXT[grade]}: mất ${fmtU(loss)}`;
     let sizeNote = '';
     if ((key === 'raise' || key === 'bet') && chosenOpt.action.to && a.to) {
       const L = h.legal();
@@ -133,9 +146,10 @@ export function gradeDecision(h: Hand, seat: number, a: Action, advice: Advice, 
           : ` Size bạn chọn khác mô hình (${(model / h.bb).toFixed(1)}bb), EV tính theo size mô hình.`;
       }
     }
+    const xs = xEVs ? ` EV trước bot (chấm theo cột này): ${advice.options.map((o, i) => `${o.label} ${fmtU(xEVs[i] * scale)}`).join(' · ')}.` : '';
     return {
-      ...base, chosen: chosenLabel, grade, evLoss: loss, title,
-      detail: `${advice.note}. GTO: ${strat}. EV (${isBB ? 'bb' : '$ giải thưởng'}): ${evs}.${sizeNote}${exploit}`,
+      ...base, chosen: chosenLabel, grade, evLoss: loss, title, ...(xEVs ? { basis: 'exploit' as const } : {}),
+      detail: `${advice.note}. GTO: ${strat}. EV (${isBB ? 'bb' : '$ giải thưởng'}): ${evs}.${xs}${sizeNote}${xEVs ? '' : exploit}`,
     };
   }
   const strat = advice.options.map(o => `${o.label} ${(o.freq * 100).toFixed(0)}%`).join(' · ');

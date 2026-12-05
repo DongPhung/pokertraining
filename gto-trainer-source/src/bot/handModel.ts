@@ -4,7 +4,9 @@ import { NUM_COMBOS, COMBO_C1, COMBO_C2, comboIndex, COMBO_CLASS } from '../gto/
 import { NUM_CLASSES } from '../gto/handclass';
 import type { PathStep, PFSpot, PFAct } from '../gto/postflopSolver';
 import type { PFNode } from '../gto/pfShared';
-import { pfSolve, pfQuery, pfFree, pfReach, deviceSpeed } from '../gto/solverClient';
+import { pfSolve, pfQuery, pfFree, pfReach, pfExploit, deviceSpeed } from '../gto/solverClient';
+import type { ExploitInfo, SolverLock } from '../gto/postflopSolver';
+import type { Profile } from './profiles';
 import { classifyFlopSpot } from '../gto/flopSpots';
 import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type BookAct } from '../gto/flopBook';
 import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
@@ -113,6 +115,9 @@ interface FlopState {
   conv?: number;
   tree?: TreeName;
   spath: PathStep[];
+  /** seats of the solve's player 0 (OOP) and 1 (IP) */
+  oop?: number;
+  ip?: number;
 }
 
 /**
@@ -155,7 +160,10 @@ export class HandModel {
     const fresh = h.log.every(e => e.street !== 1);
     const st: FlopState = { src: 'policy', valid: true, path: [], node: -1, spath: [] };
     const spotId = this.ctx.cash ? classifyFlopSpot(h) : null;
-    if (fresh && (flopMode === 'auto' || flopMode === 'book') && bookHasSpot(spotId)) {
+    // vs a non-GTO bot with the exploit view on, 'auto' solves the flop at the table: the pre-solved data
+    // has no tree to lock the bot's strategy in
+    const wantTree = flopMode === 'auto' && !!this.exploitTarget();
+    if (fresh && !wantTree && (flopMode === 'auto' || flopMode === 'book') && bookHasSpot(spotId)) {
       const spot = getBookSpot(spotId!);
       const rep = nearestRepFlop(h.board.slice(0, 3));
       if (spot && rep.idx >= 0) { st.src = 'book'; st.spot = spot; st.rep = rep.idx; st.node = spot.byPath.get('') ?? -1; }
@@ -406,7 +414,7 @@ export class HandModel {
           maxCombos: P.combos, tree, turnSample: P.sample,
         };
         const r = await pfSolve(spot, { timeMs: P.ms, maxIters: P.iters });
-        Object.assign(f, { sid: r.sid, iterations: r.iterations, conv: r.conv, tree });
+        Object.assign(f, { sid: r.sid, iterations: r.iterations, conv: r.conv, tree, oop, ip });
         return;
       }
       if (h.street === 2) {
@@ -425,7 +433,10 @@ export class HandModel {
       }
       const old = this.solve!;
       this.syncRiver();
-      const reach = await pfReach(old.sid, old.path);
+      // the bot's range on the river is the one it really plays to (strategy bent by its profile)
+      const tgt = this.exploitTarget();
+      const lock: SolverLock | null = tgt ? { p: tgt.bot === old.oop ? 0 : 1, profile: tgt.profile } : null;
+      const reach = await pfReach(old.sid, old.path, lock);
       const mass = (r: ArrayLike<number>) => { let t = 0; for (let i = 0; i < r.length; i++) t += r[i]; return t; };
       if (!reach || mass(reach[0]) <= 1e-9 || mass(reach[1]) <= 1e-9) { old.valid = false; return; }
       const spot: PFSpot = {
@@ -583,6 +594,66 @@ export class HandModel {
       unit: this.ctx.cash ? 'bb' : '$', game: this.ctx.cash ? 'cash' : 'tour',
       note, options: opts, layers, present, restLabel: facing ? 'Fold' : 'Check',
       quality: { kind: 'solve', iters: q?.iters, conv: q && Number.isFinite(q.conv) ? Math.max(0, q.conv) : undefined, potBB: h.pot / h.bb },
+    };
+  }
+
+  /** Hero vs a non-GTO bot heads-up in cash with the exploit view on: the bot's seat and profile. */
+  exploitTarget(): { hero: number; bot: number; profile: Exclude<Profile, 'gto'> } | null {
+    const cash = this.ctx.cash;
+    if (!cash || !cash.exploit) return null;
+    this.initRanges();
+    if (!this.hu || !this.hu.includes(cash.hero)) return null;
+    const bot = this.hu[0] === cash.hero ? this.hu[1] : this.hu[0];
+    const profile = cash.profiles[bot] ?? 'gto';
+    return profile === 'gto' ? null : { hero: cash.hero, bot, profile };
+  }
+
+  /**
+   * Best response for the hero at the current solved decision vs the bot locked to its profile:
+   * the value of each of `adv`'s options, how the bot answers them, and the hero's equity vs the bot's range
+   * as it really plays and as a GTO player would have it. Null outside a solved heads-up spot.
+   */
+  async exploitFor(seat: number, adv: Advice): Promise<NonNullable<Advice['exploit']> | null> {
+    const tgt = this.exploitTarget();
+    const h = this.h;
+    if (!tgt || seat !== tgt.hero || h.street === 0 || adv.source !== 'solver' || adv.kind !== 'postflop') return null;
+    let sid: number | undefined, path: PathStep[] = [], oop: number | undefined;
+    if (h.street === 1) {
+      const f = this.flop;
+      if (!f || this.flopSource() !== 'solve' || f.sid === undefined) return null;
+      sid = f.sid; path = f.spath; oop = f.oop;
+    } else {
+      if (!this.solve || !this.solve.valid) return null;
+      this.syncRiver();
+      sid = this.solve.sid; path = this.solve.path; oop = this.solve.oop;
+    }
+    if (sid === undefined || oop === undefined) return null;
+    const combo = comboIndex(h.hole[seat][0], h.hole[seat][1]);
+    let info: ExploitInfo | null = null;
+    try { info = await pfExploit(sid, path, tgt.bot === oop ? 0 : 1, tgt.profile, [combo]); } catch (e) { console.error(e); }
+    const evs = info?.evs[combo];
+    if (!info || !evs || evs.length !== adv.options.length || info.acts.some((a, i) => a.label !== adv.options[i].label)) return null;
+    const mine = new Float64Array(NUM_COMBOS); mine[combo] = 1;
+    const eqOf = (r: Float64Array) => {
+      let t = 0; for (let k = 0; k < NUM_COMBOS; k++) t += r[k];
+      return t > 1e-12 ? this.comboEquities(mine, r, 200).get(combo) : undefined;
+    };
+    const eqLock = eqOf(info.botReach), eqGto = eqOf(info.botReachGto);
+    let best = 0, gtoBest = 0;
+    evs.forEach((v, i) => { if (v > evs[best]) best = i; });
+    adv.options.forEach((o, i) => { if (o.freq > adv.options[gtoBest].freq) gtoBest = i; });
+    const gain = evs[best] - evs[gtoBest];
+    return {
+      label: adv.options[best].label, key: adv.options[best].key, gain,
+      evs: adv.options.map((o, i) => ({ label: o.label, ev: evs[i] })),
+      note: gain > 0.05
+        ? `Trước bot này, ${adv.options[best].label} lời hơn nước GTO (${adv.options[gtoBest].label}) khoảng ${gain.toFixed(2)}bb.`
+        : 'Nước GTO cũng là nước tốt nhất (hoặc ngang) trước bot này.',
+      kind: 'postflop', profile: tgt.profile, optEvs: evs.slice(),
+      answers: info.answers.map(a => (a ? { lock: { ...a.lock }, gto: { ...a.gto } } : null)),
+      addBB: adv.options.map(o => (o.action.to !== undefined && (o.key === 'bet' || o.key === 'raise' || o.key === 'allin') ? (o.action.to - h.streetBet[seat]) / h.bb : 0)),
+      potBB: h.pot / h.bb, toCallBB: h.legal().toCall / h.bb,
+      eqLock, eqGto,
     };
   }
 

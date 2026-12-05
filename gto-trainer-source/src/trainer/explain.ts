@@ -11,6 +11,7 @@
 import type { Advice, AdviceOption } from '../bot/advisor';
 import type { DecisionFacts, Grade } from './trainer';
 import { PRIZE_POOL } from '../engine/tournament';
+import { exploitLesson, exploitPicks, PROFILE_SHORT } from './exploitLesson';
 
 export type Tone = 'good' | 'warn' | 'bad' | 'info';
 
@@ -25,6 +26,10 @@ export interface ExplainRow {
   gap: number | null;
   best: boolean;
   mine: boolean;
+  /** EV below the best action vs the bot(s) (exploit column); null when there is no exploit data */
+  xGap: number | null;
+  /** best action vs the bot(s) */
+  xBest: boolean;
 }
 
 export interface ExplainInput {
@@ -36,6 +41,8 @@ export interface ExplainInput {
   street: number;
   advice: Pick<Advice, 'options' | 'source' | 'kind' | 'unit' | 'game' | 'exact' | 'equity' | 'quality' | 'exploit'>;
   facts?: DecisionFacts;
+  /** the grade is against the EV vs the bot(s), not GTO */
+  basis?: 'exploit';
 }
 
 export interface Explanation { rows: ExplainRow[]; blocks: ExplainBlock[] }
@@ -75,11 +82,20 @@ export function explainDecision(inp: ExplainInput, outcome?: Outcome | null): Ex
   const { best, hasEV } = bestOf(advice.options);
   const mineOpt = advice.options.find(o => o.label === inp.chosen);
   const blocks: ExplainBlock[] = [];
-  const rows: ExplainRow[] = advice.options.map(o => ({
+  const ex = advice.exploit;
+  const xs = ex?.optEvs && ex.optEvs.length === advice.options.length && ex.optEvs.every(Number.isFinite) ? ex.optEvs : null;
+  const xBestV = xs ? Math.max(...xs) : 0;
+  const xBestI = xs ? xs.indexOf(xBestV) : -1;
+  const rows: ExplainRow[] = advice.options.map((o, i) => ({
     label: o.label, freq: o.freq,
     gap: hasEV && o.ev !== undefined && best ? Math.max(0, (best.ev! - o.ev) * scale) : null,
     best: !!best && o === best, mine: o === mineOpt,
+    xGap: xs ? Math.max(0, (xBestV - xs[i]) * scale) : null,
+    xBest: i === xBestI,
   }));
+  const byExploit = inp.basis === 'exploit' && !!xs;
+  const botName = ex?.kind === 'postflop' ? (PROFILE_SHORT[ex.profile ?? ''] ?? 'bot') : 'các bot trên bàn';
+  const xBestOpt = xBestI >= 0 ? advice.options[xBestI] : null;
 
   // ---- not graded: no solver model for this spot, or your action is not in it
   if (grade === 'info' || advice.source !== 'solver' || !mineOpt || !best) {
@@ -98,7 +114,23 @@ export function explainDecision(inp: ExplainInput, outcome?: Outcome | null): Ex
   const fold = /fold/i.test(inp.chosen);
 
   // ---- 1) verdict
-  if (grade === 'good') {
+  if (byExploit && xBestOpt) {
+    const gtoPick = exploitPicks(advice.options, ex!);
+    const gtoLabel = gtoPick ? advice.options[gtoPick.bg].label : best.label;
+    if (grade === 'good' || grade === 'mixed') {
+      blocks.push({
+        head: grade === 'good' ? 'Khai thác đúng' : 'Chấp nhận được', tone: 'good',
+        text: grade === 'good'
+          ? `${inp.chosen} là nước lời nhất trước ${botName} (chấm theo EV khai thác, không theo GTO).${mineOpt.label !== gtoLabel ? ` GTO chọn ${gtoLabel}, nhưng ${botName} chơi lệch nên nước của bạn lời hơn.` : ''}`
+          : `${inp.chosen} kém ${xBestOpt.label} khoảng ${fmtU(loss)} trước ${botName}: gần như ngang nhau.`,
+      });
+    } else {
+      blocks.push({
+        head: grade === 'big' ? 'Sai nặng (khai thác)' : 'Sai nhẹ (khai thác)', tone: grade === 'big' ? 'bad' : 'warn',
+        text: `Trước ${botName}, ${inp.chosen} kém ${xBestOpt.label} ${fmtU(loss)} EV mỗi lần.${mineOpt.label === gtoLabel ? ` Đây là nước GTO: không sai về lý thuyết, nhưng bỏ lỡ tiền mà ${botName} để lại.` : ''} Trainer đang chấm theo khai thác (đổi trong ⚙ Cài đặt).`,
+      });
+    }
+  } else if (grade === 'good') {
     blocks.push({
       head: 'Vì sao chuẩn', tone: 'good',
       text: `${inp.chosen} khớp chiến lược GTO${mineOpt.freq > 0 ? ` (solver chơi nước này ${pct(mineOpt.freq)} số lần)` : ''}.${advice.exact ? ' Đây là đáp án chính xác của mô hình.' : ''} Nghĩa là về lâu dài không có nước nào lời hơn đáng kể.`,
@@ -145,7 +177,7 @@ export function explainDecision(inp: ExplainInput, outcome?: Outcome | null): Ex
 
   // ---- 3) what the best action is for (nothing to call: bet for value or as a bluff)
   const aggressive = best.key === 'bet' || best.key === 'raise' || best.key === 'allin';
-  if (facts && facts.need === null && eq !== undefined && aggressive && mineOpt !== best && (grade === 'small' || grade === 'big') && inp.street > 0) {
+  if (!byExploit && facts && facts.need === null && eq !== undefined && aggressive && mineOpt !== best && (grade === 'small' || grade === 'big') && inp.street > 0) {
     if (eq >= 0.65) {
       blocks.push({
         head: 'Vì sao nên bet', tone: 'info',
@@ -166,7 +198,7 @@ export function explainDecision(inp: ExplainInput, outcome?: Outcome | null): Ex
       head: 'GTO chơi hỗn hợp', tone: 'info',
       text: `Với tay này solver không luôn chọn một nước: ${often.map(o => `${o.label} ${pct(o.freq)}`).join(', ')}. Các nước đó có EV gần bằng nhau, nên chọn nước nào trong đó cũng đúng. Solver trộn để đối thủ không đoán được bạn; bạn không cần "đoán đúng nước nhiều % hơn".${mineOpt.freq < 0.1 ? ` Nước bạn chọn (${inp.chosen}) không nằm trong số đó.` : ''}`,
     });
-  } else if ((grade === 'good' || grade === 'mixed') && mineOpt.freq < 0.1) {
+  } else if (!byExploit && (grade === 'good' || grade === 'mixed') && mineOpt.freq < 0.1) {
     blocks.push({
       head: 'Nước hiếm nhưng vẫn ổn', tone: 'info',
       text: `Solver hiếm khi chọn ${inp.chosen} với tay này (${pct(mineOpt.freq)}), nhưng EV của nó chỉ kém nước tốt nhất ${fmtU(loss)} nên không bị tính là lỗi.`,
@@ -217,10 +249,14 @@ export function explainDecision(inp: ExplainInput, outcome?: Outcome | null): Ex
   if (trust && noise !== null && loss > 0 && loss <= noise) trust += ` Mức mất ${fmtU(loss)} của bạn nằm trong sai số này, đừng coi là lỗi chắc chắn.`;
   if (trust) blocks.push({ head: 'Nên tin điểm này tới đâu', tone: 'info', text: trust });
 
-  if (advice.exploit && (grade === 'small' || grade === 'big')) {
+  const lesson = ex && xs ? exploitLesson(advice.options, ex) : null;
+  if (lesson) blocks.push({ head: `Khai thác ${botName}: ${lesson.head}`, tone: lesson.tag === 'same' ? 'info' : 'warn', text: lesson.text });
+  if (ex && !byExploit && (grade === 'small' || grade === 'big')) {
     blocks.push({
       head: 'Nước "sai" theo GTO có thể lời trước bot', tone: 'info',
-      text: 'Trainer luôn chấm theo GTO, tức giả định đối thủ chơi cân bằng. Bot Nit, Station hay Maniac chơi lệch nên đôi khi nước bị trừ điểm lại lời hơn trước đúng bot đó. Xem mục Khai thác.',
+      text: xs
+        ? `Đang chấm theo GTO. Trước ${botName}, nước lời nhất là ${xBestOpt?.label} (xem cột Khai thác trong bảng). Muốn được chấm theo khai thác: ⚙ Cài đặt → Khai thác bot.`
+        : 'Trainer chấm theo GTO, tức giả định đối thủ chơi cân bằng. Bot Nit, Station hay Maniac chơi lệch nên đôi khi nước bị trừ điểm lại lời hơn trước đúng bot đó. Xem mục Khai thác.',
     });
   }
   return { rows, blocks };
@@ -245,7 +281,11 @@ export const EXPLAIN_FAQ: { q: string; a: string }[] = [
     a: 'Là EV của nước tốt nhất trừ EV nước bạn chọn, tính trung bình mỗi lần gặp đúng spot này. Không phải bạn vừa mất 0,8bb trong ván. Ngưỡng ở cash: dưới 0,05bb là chuẩn, dưới 0,25bb chấp nhận, dưới 1bb sai nhẹ, từ 1bb trở lên sai nặng. Ở giải đấu: 0,10 / 0,50 / 2,00 đô trên quỹ thưởng.',
   },
   {
+    q: 'Vì sao nước GTO lại bị chấm sai khi gặp bot?',
+    a: 'GTO là cách chơi không ai khai thác được, nhưng cũng không tự khai thác ai. Bot Station gần như không bỏ bài, nên bluff mất tiền và value bet lớn lời hơn; bot Nit bỏ bài quá nhiều, nên bluff (kể cả raise bluff) lời hơn và cần fold khi nó cược mạnh; bot Maniac bluff quá nhiều, nên bắt bluff rộng hơn và check để nó tự cược. Khi chấm theo khai thác, trainer khoá chiến lược của bot theo đúng kiểu của nó rồi tìm nước lời nhất cho bạn, nên nước GTO có thể bị trừ điểm vì bỏ lỡ tiền bot để lại.',
+  },
+  {
     q: 'Khi nào không nên tin điểm?',
-    a: 'Flop dùng dữ liệu giải trước tính theo nhóm tay trên flop mẫu gần nhất, nên chênh nhỏ chỉ là hoà. Solver giải lúc chơi còn sai số (ghi trong mục "Nên tin điểm này tới đâu"). Trainer cũng giả định đối thủ chơi GTO: trước bot Nit, Station, Maniac nước khai thác có thể lời hơn nước GTO. Size cược của bạn khác cây solver thì được chấm theo size gần nhất.',
+    a: 'Flop dùng dữ liệu giải trước tính theo nhóm tay trên flop mẫu gần nhất, nên chênh nhỏ chỉ là hoà. Solver giải lúc chơi còn sai số (ghi trong mục "Nên tin điểm này tới đâu"). Ở Cash, gặp bot Nit, Station, Maniac trong pot 2 người, trainer mặc định chấm theo khai thác (EV trước đúng kiểu bot đó, đổi trong ⚙ → Khai thác bot); spot ngoài mô hình (pot nhiều người) vẫn chấm theo GTO, tức giả định đối thủ chơi cân bằng. Size cược của bạn khác cây solver thì được chấm theo size gần nhất.',
   },
 ];

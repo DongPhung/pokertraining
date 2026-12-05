@@ -9,6 +9,8 @@ export interface CashCtx {
   depth: number; // 50 / 100 / 200
   profiles: Profile[]; // by seat
   hero: number; // hero seat
+  /** compute the postflop best response vs the bot in a heads-up pot (hero only) */
+  exploit?: boolean;
 }
 
 const gtoCache = new Map<number, CashPreflopSolver>();
@@ -193,6 +195,8 @@ export function cashAdvice(h: Hand, seat: number, hc: number, ctx: CashCtx): Adv
     adv.exploit = {
       label: lv.labels[best], key: lv.keys[best], gain,
       evs: lv.labels.map((l, i) => ({ label: l, ev: lv.evs[i] })),
+      kind: 'preflop',
+      optEvs: lv.labels.length === v.labels.length && lv.labels.every((l, i) => l === v.labels[i]) && lv.evs.every(Number.isFinite) ? lv.evs.slice() : undefined,
       note: gain > 0.05
         ? `Trước đội hình bàn này, ${lv.labels[best]} lời hơn nước GTO (${lv.labels[gtoBest]}) khoảng ${gain.toFixed(2)}bb.`
         : 'Nước GTO cũng là nước tốt nhất trước đội hình bàn này.',

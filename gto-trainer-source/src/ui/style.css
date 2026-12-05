@@ -542,3 +542,6 @@ body.two-color .card.c, body.two-color .mini.c { color: var(--spade); }
 .xtable tr.mine td { color: var(--accent); font-weight: 700; }
 .xtable td i { font-style: normal; font-size: 11px; }
 .faq { display: grid; gap: 10px; margin-top: 4px; }
+/* exploit column / best action vs the bot */
+.xtable td.xbest, .exploit .xbest { color: var(--good); font-weight: 600; }
+.exploit .m { margin-top: 4px; }

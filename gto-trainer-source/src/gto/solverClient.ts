@@ -3,7 +3,8 @@ import { neededSolves, PREFLOP_ITERS, PUSHFOLD_ITERS } from '../bot/advisor';
 import { hasPushFold, primePushFold, solvePushFold } from './pushfold';
 import { hasPreflop, primePreflop, solvePreflop } from './preflop';
 import SolverWorker from './solverWorker?worker&inline';
-import { PostflopSolver, runBench, type PFSpot, type PathStep } from './postflopSolver';
+import { PostflopSolver, runBench, type PFSpot, type PathStep, type SolverLock, type ExploitInfo } from './postflopSolver';
+import type { BendProfile } from '../bot/profileBend';
 import { serializeNode, solveAndMeasure, type PFNode } from './pfShared';
 
 let worker: Worker | null = null;
@@ -79,10 +80,10 @@ export async function pfSolve(spot: PFSpot, opts: { timeMs: number; maxIters: nu
 }
 
 /** Both players' reach (1326 weights each) at a path of a solve. */
-export async function pfReach(sid: number, path: PathStep[]): Promise<[Float64Array, Float64Array] | null> {
+export async function pfReach(sid: number, path: PathStep[], lock?: SolverLock | null): Promise<[Float64Array, Float64Array] | null> {
   const local = localSolves.get(sid);
-  if (local) return local.reaches(path);
-  const res = await call({ type: 'pf-reach', sid, path });
+  if (local) return local.reaches(path, lock);
+  const res = await call({ type: 'pf-reach', sid, path, lock: lock ?? null });
   return res ? res.reach : null;
 }
 
@@ -126,6 +127,14 @@ export async function pfQuery(sid: number, path: PathStep[], evCombos: number[])
   if (local) return serializeNode(local, path, evCombos);
   const res = await call({ type: 'pf-query', sid, path, evCombos });
   return res ? res.node : null;
+}
+
+/** Best response at `path` for the player to act vs the other player locked to a bot profile. */
+export async function pfExploit(sid: number, path: PathStep[], lockP: 0 | 1, profile: BendProfile, combos: number[]): Promise<ExploitInfo | null> {
+  const local = localSolves.get(sid);
+  if (local) return local.exploit(path, lockP, profile, combos);
+  const res = await call({ type: 'pf-exploit', sid, path, lockP, profile, combos });
+  return res ? res.info : null;
 }
 
 export function pfFree(sid: number) {

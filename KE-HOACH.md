@@ -121,6 +121,8 @@ Cần chốt hướng ở đầu session:
 
 **Phụ thuộc:** cần cây cược của S3.
 
+**Phần trainer xong 5/12/2026** trên nhánh `pvp-exploit-trainer` (từ `pvp`): node-lock + best response ở flop/turn/river (pot 2 người, Cash), cột Khai thác trong trainer, ⚙ chấm theo khai thác / GTO / tắt, bài học "khi nào bluff, khi nào nit" sinh từ số liệu. Chi tiết trong `TRANG-THAI.md`. Còn lại: bot tự dùng best response, và kiểm tra bot đấu bot (bot best response thắng mỗi kiểu bot nhiều hơn bot GTO).
+
 ---
 
 ## Việc để sau (chưa xếp lịch)
@@ -139,4 +141,4 @@ Cần chốt hướng ở đầu session:
 | S3 | Nhiều size postflop turn/river | Vừa–nặng | Xong 28/11/2026 |
 | S4 | Solver flop | Nặng | Xong 28/11/2026 |
 | S5 | Preflop nhiều người | Nặng | Chưa làm |
-| S6 | Node-lock khai thác postflop | Vừa | Chưa làm |
+| S6 | Node-lock khai thác postflop | Vừa | Xong phần trainer 5/12/2026 (nhánh `pvp-exploit-trainer`) |

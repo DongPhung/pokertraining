@@ -18,7 +18,7 @@ self.onmessage = (e: MessageEvent) => {
   }
   if (d.type === 'pf-reach') {
     const s = solves.get(d.sid);
-    post({ id: d.id, reach: s ? s.reaches(d.path) : null });
+    post({ id: d.id, reach: s ? s.reaches(d.path, d.lock) : null });
     return;
   }
   if (d.type === 'pf-bench') {
@@ -29,6 +29,13 @@ self.onmessage = (e: MessageEvent) => {
   if (d.type === 'pf-query') {
     const s = solves.get(d.sid);
     post({ id: d.id, node: s ? serializeNode(s, d.path, d.evCombos) : null });
+    return;
+  }
+  if (d.type === 'pf-exploit') {
+    const s = solves.get(d.sid);
+    let info = null;
+    try { info = s ? s.exploit(d.path, d.lockP, d.profile, d.combos) : null; } catch (err) { console.error(err); }
+    post({ id: d.id, info });
     return;
   }
   if (d.type === 'pf-free') { solves.delete(d.sid); return; }
