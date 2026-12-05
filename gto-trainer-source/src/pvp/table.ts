@@ -17,6 +17,10 @@ export const PVP_SEATS = 8;
 export const PVP_SB = 50;
 export const PVP_BB = 100;
 export const PVP_STACK = 200 * PVP_BB; // 200BB
+/** Buy-in a player may bring from their Cash session (self-declared: the server has no accounts). */
+export const PVP_MIN_BUYIN = 10 * PVP_BB;
+export const PVP_MAX_BUYIN = 400 * PVP_BB;
+export const validBuyIn = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= PVP_MIN_BUYIN && n <= PVP_MAX_BUYIN;
 export const ACTION_MS = 30_000;
 export const RECONNECT_MS = 120_000;
 export const NEXT_HAND_MS = 3_000;
@@ -26,7 +30,7 @@ export const MAX_NAME = 16;
 /** finished-hand summaries kept for a player whose client has not collected them (e.g. offline) */
 export const MAX_PENDING_SUMMARIES = 30;
 
-export type JoinError = 'roomFull' | 'seatTaken' | 'badName' | 'alreadySeated';
+export type JoinError = 'roomFull' | 'seatTaken' | 'badName' | 'alreadySeated' | 'badBuyIn';
 export type AddBotError = 'notHost' | 'roomFull' | 'seatTaken';
 /** How long a bot "thinks" before acting (uniform in [min, max]). */
 export const BOT_MIN_MS = 700;
@@ -39,6 +43,10 @@ export interface PvpPlayer {
   seat: number;
   stack: number;
   buyIns: number;
+  /** total chips bought in (net = stack - invested); absent in old snapshots = buyIns * PVP_STACK */
+  invested?: number;
+  /** sat down with chips carried from the Cash session: top-ups are chosen by the client, never automatic */
+  wallet?: boolean;
   joinedAt: number;
   sittingOut: boolean;
   connected: boolean;
@@ -54,15 +62,20 @@ export interface PvpPlayer {
   yielding?: boolean;
 }
 
+/** Chips a player has bought in so far (snapshots from before variable buy-ins only had full 200BB buy-ins). */
+export const investedOf = (p: Pick<PvpPlayer, 'invested' | 'buyIns'>): number => p.invested ?? p.buyIns * PVP_STACK;
+
 /** A player waiting for a bot to give up its seat (the room was full of people + bots). */
-export interface PendingJoin { id: string; name: string; at: number; /** the bot giving up its seat */ botId: string; seat: number }
+export interface PendingJoin { id: string; name: string; at: number; /** the bot giving up its seat */ botId: string; seat: number; buyIn?: number }
 
 export interface PublicSeat {
   seat: number;
   name: string;
   stack: number;
   buyIns: number;
-  net: number; // chips, = stack - buyIns * PVP_STACK
+  /** total chips bought in */
+  invested: number;
+  net: number; // chips, = stack - invested
   isHost: boolean;
   isYou: boolean;
   sittingOut: boolean;
@@ -295,11 +308,12 @@ export class PvpTable {
    * Sit down. When the table is full of people and bots, a bot gives up its seat: at once if it
    * is not in the current hand, otherwise after the hand (the joiner is queued: `seat: null`).
    */
-  join(id: string, rawName: string, seat?: number, now = this.now): { ok: true; seat: number | null } | { ok: false; error: JoinError } {
+  join(id: string, rawName: string, seat?: number, now = this.now, buyIn?: number): { ok: true; seat: number | null } | { ok: false; error: JoinError } {
     this.now = now;
     if (this.player(id) || this.isPending(id)) return { ok: false, error: 'alreadySeated' };
     const name = rawName.trim().replace(/\s+/g, ' ');
     if (name.length < 1 || name.length > MAX_NAME) return { ok: false, error: 'badName' };
+    if (buyIn !== undefined && !validBuyIn(buyIn)) return { ok: false, error: 'badBuyIn' };
     if (!this.isFull && seat !== undefined && seat >= 0 && seat < PVP_SEATS && this.seats[seat] !== null) return { ok: false, error: 'seatTaken' };
     if (this.isFull) {
       const bots = this.players.filter(p => p.bot && !p.leaving && !p.yielding);
@@ -309,22 +323,23 @@ export class PvpTable {
       else {
         const b = bots[bots.length - 1];
         b.yielding = true;
-        this.pending.push({ id, name, at: now, botId: b.id, seat: b.seat });
+        this.pending.push({ id, name, at: now, botId: b.id, seat: b.seat, buyIn });
         this.touch();
         return { ok: true, seat: null };
       }
     }
-    return { ok: true, seat: this.seatPlayer(id, name, seat, now) };
+    return { ok: true, seat: this.seatPlayer(id, name, seat, now, buyIn) };
   }
 
-  private seatPlayer(id: string, name: string, seat: number | undefined, now: number): number {
+  private seatPlayer(id: string, name: string, seat: number | undefined, now: number, buyIn?: number): number {
     let s = seat ?? this.seats.findIndex(x => x === null);
     if (s < 0 || s >= PVP_SEATS || this.seats[s] !== null) s = this.seats.findIndex(x => x === null);
+    const chips = buyIn ?? PVP_STACK;
     this.seats[s] = {
-      id, name, seat: s, stack: PVP_STACK, buyIns: 1, joinedAt: now, sittingOut: false, connected: true,
+      id, name, seat: s, stack: chips, buyIns: 1, invested: chips, wallet: buyIn !== undefined, joinedAt: now, sittingOut: false, connected: true,
       disconnectedAt: null, timeouts: 0, autoTopup: false, leaving: false, handsPlayed: 0, hud: emptyHud(),
     };
-    this.totalBoughtIn += PVP_STACK;
+    this.totalBoughtIn += chips;
     if (!this.hostId) this.hostId = id;
     this.touch();
     this.maybeStartWaiting(now);
@@ -342,7 +357,7 @@ export class PvpTable {
     const name = BOT_NAMES.find(n => !used.has(n.toLowerCase())) ?? `Bot ${this.botSeq + 1}`;
     const id = `bot:${++this.botSeq}`;
     this.seats[s] = {
-      id, name, seat: s, stack: PVP_STACK, buyIns: 1, joinedAt: now, sittingOut: false, connected: true,
+      id, name, seat: s, stack: PVP_STACK, buyIns: 1, invested: PVP_STACK, joinedAt: now, sittingOut: false, connected: true,
       disconnectedAt: null, timeouts: 0, autoTopup: true, leaving: false, handsPlayed: 0, hud: emptyHud(),
       bot: { profile: BOT_PROFILES[this.randInt(BOT_PROFILES.length)] },
     };
@@ -436,13 +451,19 @@ export class PvpTable {
     this.maybeStartWaiting(now);
   }
 
-  /** Top up to 200BB. Only when your stack is 0 and you are not in a hand. */
-  topup(id: string, now = this.now): boolean {
+  /**
+   * Top up to 200BB. Only when your stack is 0 and you are not in a hand.
+   * A player who brought chips from Cash chooses the amount (`amount`); everyone else gets 200BB.
+   */
+  topup(id: string, now = this.now, amount?: number): boolean {
     const p = this.player(id);
     if (!p || p.leaving || p.stack > 0 || this.inHand(p)) return false;
-    p.stack = PVP_STACK;
+    const add = p.wallet ? amount : PVP_STACK;
+    if (add === undefined || (p.wallet && !validBuyIn(add))) return false;
+    p.stack = add;
     p.buyIns++;
-    this.totalBoughtIn += PVP_STACK;
+    p.invested = investedOf(p) + add;
+    this.totalBoughtIn += add;
     this.touch();
     this.maybeStartWaiting(now);
     return true;
@@ -462,7 +483,7 @@ export class PvpTable {
   setAutoTopup(id: string, on: boolean, now = this.now): void {
     const p = this.player(id);
     if (!p) return;
-    p.autoTopup = on;
+    p.autoTopup = on && !p.wallet; // carried chips are never topped up for you
     if (on && p.stack === 0 && !this.inHand(p)) this.topup(id, now);
     this.touch();
   }
@@ -552,8 +573,8 @@ export class PvpTable {
       const hi = this.handIndexOf(p);
       const dealt = hi >= 0 && this.phase === 'hand';
       const ps: PublicSeat = {
-        seat: s, name: p.name, stack: dealt && h ? h.stacks[hi] : p.stack, buyIns: p.buyIns,
-        net: p.stack - p.buyIns * PVP_STACK, // as of the start of the current hand
+        seat: s, name: p.name, stack: dealt && h ? h.stacks[hi] : p.stack, buyIns: p.buyIns, invested: investedOf(p),
+        net: p.stack - investedOf(p), // as of the start of the current hand
         isHost: p.id === this.hostId, isYou: p.id === id, sittingOut: p.sittingOut, connected: p.connected,
         leaving: p.leaving, needsTopup: p.stack === 0 && !dealt, inHand: dealt,
         folded: dealt && h ? h.folded[hi] : false, allIn: dealt && h ? h.allIn[hi] : false,
@@ -688,7 +709,7 @@ export class PvpTable {
   private seatPending(now: number) {
     while (this.pending.length && !this.isFull) {
       const q = this.pending.shift()!;
-      this.seatPlayer(q.id, q.name, q.seat, now);
+      this.seatPlayer(q.id, q.name, q.seat, now, q.buyIn);
     }
   }
 
@@ -808,7 +829,7 @@ export class PvpTable {
     // remove leavers, auto top-up
     for (const p of this.players) {
       if (p.leaving || p.yielding) { this.removePlayer(p); continue; }
-      if (p.stack === 0 && p.autoTopup) { p.stack = PVP_STACK; p.buyIns++; this.totalBoughtIn += PVP_STACK; }
+      if (p.stack === 0 && p.autoTopup) { p.stack = PVP_STACK; p.buyIns++; p.invested = investedOf(p) + PVP_STACK; this.totalBoughtIn += PVP_STACK; }
     }
     this.seatPending(this.now);
     this.phase = 'between';

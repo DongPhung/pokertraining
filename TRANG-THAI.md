@@ -121,6 +121,16 @@ Kế hoạch P1–P5: https://claude.ai/artifact/HgjrdwSNQB5gbPPjv2Dymm
   - Không đổi cách chấm hay ngưỡng, chỉ giải thích. Giới hạn: preflop chưa có equity; pot nhiều người không có giải thích vì không chấm.
 - 143 test pass. `gto-trainer.html` và `gto-trainer-pwa/` đã build lại.
 
+## Nhánh `pvp-carry-cash` (từ `pvp`, 5/12/2026): mang chip Cash sang Bạn bè (ví chung, hai chiều)
+- **Cách dùng**: ở sảnh Bạn bè, nếu có phiên Cash (hero còn ≥ 10bb, không có ván Cash dở) hiện ô "Mang chip từ Cash sang" (mặc định bật, 10 đến tối đa min(stack Cash, 400bb)bb). Tắt ô này thì vào bàn 200BB ảo như cũ. Rời bàn (tự rời, bị mời ra, mất kết nối, đóng app) thì chip còn lại về Cash.
+- **Kế toán Cash**: mang X sang thì `stack -= X` và `buyIn -= X` nên thắng thua Cash không đổi trong lúc chip ở bàn bạn bè. Khi về: `stack += chip còn lại`, `buyIn += tổng đã mang (cả top-up)`. Kết quả: thắng thua Cash cộng/trừ đúng bằng lãi/lỗ ở bàn bạn bè. Biểu đồ và bb/100 của phiên Cash không đưa kết quả bạn bè vào, chỉ dòng "bb" trong bảng người chơi.
+- **Top-up**: người mang chip Cash hết chip thì bấm Top-up một lần mua mới bằng đúng độ sâu bàn Cash (50/100/200bb, tính như mua thêm trong Cash); không có top-up tự động cho họ. Người chơi ảo vẫn 200BB như cũ.
+- **Server** (`PvpTable`, `Room`, `protocol`): `hello.buyIn` và `topup.amount` mới, hợp lệ trong [10BB, 400BB] số nguyên, sai thì `badBuyIn`/`cannotTopup`. Mỗi người có `invested` (tổng chip mua vào) và `net = stack - invested` (`PublicSeat.invested` mới); snapshot cũ không có `invested` thì suy ra từ `buyIns × 200BB`. Chip vẫn bảo toàn (`totalBoughtIn = chip trên bàn + forfeited`).
+- **Client**: `src/net/wallet.ts` giữ bản ghi `gtoft.v1.pvpwallet` {phòng, đã mang, stack cuối thấy được}. Chip lấy khỏi Cash khi server chào (`welcome`, vào mới), cộng về khi phiên kết thúc; lần mở app sau, nếu tab không còn token phòng thì trả về stack cuối đã thấy (chip đã cược giữa ván tính là mất). Tab khác chiếm ghế (`replaced`) thì không trả.
+- **Cash khi chip đang ở bạn bè**: không tạo được phiên Cash mới (nút bị khoá kèm lời nhắc) để chip có chỗ về; nếu chip về lúc ván Cash đang chạy thì vào `CashTable.inbox` và cộng khi hết ván.
+- **Giới hạn đã biết**: server không kiểm chứng được số chip mang vào (không có tài khoản), chỉ kiểm khoảng hợp lệ; đủ cho nhóm bạn bè, không chống gian lận. Hai thiết bị dùng hai ví riêng (localStorage). Chưa thử trên Android thật.
+- Thử bằng Chrome headless: mang 60bb, chơi, rời → Cash khớp từng chip; không mang → Cash không đổi; đóng tab giữa chừng → mở lại chip về; hết chip → top-up → rời, net Cash đúng. 162 test pass (thêm `tests/pvpWallet.test.ts`, 19 test). `gto-trainer.html` và `gto-trainer-pwa/` đã build lại.
+
 ## Giới hạn đã biết
 - Preflop (cả hai chế độ) là mô hình đơn giản hoá: mỗi lần một người phản ứng, chưa có overcall, squeeze, cold 4bet; một size mỗi bước.
 - Postflop: trong lời giải flop, turn chỉ có 1 size và river không cược (tính theo equity), nên tay mạnh có xu hướng dồn tiền sớm hơn thực tế: BTN (sau khi BB check) overbet 125% ở flop khá nhiều: 15–26% trên các flop mẫu đã xem, 26% trên A-K-7 rainbow. Chênh EV giữa các size thường chỉ 1–2% pot. Đã thử thêm một vòng cược river "mù" (trước lá river): chậm gấp ~3 lần mà không bớt overbet rõ, nên chưa dùng.

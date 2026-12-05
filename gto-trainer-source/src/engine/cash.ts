@@ -114,6 +114,8 @@ export class CashTable {
   readonly startStack: number;
   hand: Hand | null = null;
   rng: () => number;
+  /** Chips owed to the hero (returned from the friends table while a hand was running); added before the next hand. */
+  inbox = 0;
 
   constructor(opts: { names: string[]; profiles: string[]; depthBB: number; rng?: () => number }) {
     this.rng = opts.rng ?? Math.random;
@@ -125,6 +127,7 @@ export class CashTable {
   }
 
   startHand(): Hand {
+    if (this.inbox) { const hero = this.seats.find(x => x.isHero); if (hero) hero.stack += this.inbox; this.inbox = 0; }
     for (const s of this.seats) {
       if (s.stack < this.startStack) { s.buyIn += this.startStack - s.stack; s.stack = this.startStack; }
     }
@@ -136,10 +139,11 @@ export class CashTable {
   finishHand() {
     const h = this.hand!;
     this.seats.forEach((s, i) => { s.stack = h.stacks[i]; });
+    if (this.inbox) { const hero = this.seats.find(x => x.isHero); if (hero) hero.stack += this.inbox; this.inbox = 0; }
     updateHud(h, this.seats.map(s => s.hud));
     this.handNo++;
   }
 
   /** Session result in bb for a seat (stack minus everything bought in). */
-  netBB(i: number): number { return (this.seats[i].stack - this.seats[i].buyIn) / CASH_BB; }
+  netBB(i: number): number { return (this.seats[i].stack + (this.seats[i].isHero ? this.inbox : 0) - this.seats[i].buyIn) / CASH_BB; }
 }

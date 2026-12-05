@@ -411,6 +411,11 @@ body.two-color .card.c, body.two-color .mini.c { color: var(--spade); }
 .pvp-join .btn { flex: 1; }
 .pvp-invite { font-size: 14px; color: var(--gold); }
 .pvp-msg { font-size: 13px; color: var(--big); }
+.pvp-wallet { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.pvp-check { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
+.pvp-lobby .pvp-check input { width: 18px; height: 18px; padding: 0; flex: none; accent-color: var(--accent); }
+.pvp-check small { color: var(--muted); }
+.note.warn { color: var(--gold); }
 .pvp-help p { margin: 0 0 6px; }
 
 /* 8-seat table */

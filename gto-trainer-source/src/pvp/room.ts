@@ -171,7 +171,7 @@ export class Room {
     }
     // join as a new player
     const newId = this.newToken().slice(0, 12);
-    const r = this.table.join(newId, m.name, m.seat, now);
+    const r = this.table.join(newId, m.name, m.seat, now, m.buyIn);
     if (!r.ok) {
       if (r.error === 'roomFull') { this.io.send(connId, { t: 'roomFull' }); this.drop(connId, CLOSE.roomFull, 'room full'); return; }
       this.err(connId, r.error === 'alreadySeated' ? 'alreadyJoined' : r.error);
@@ -192,7 +192,7 @@ export class Room {
         if (!r.ok) this.err(connId, r.error);
         break;
       }
-      case 'topup': if (!t.topup(pid, now)) this.err(connId, 'cannotTopup'); break;
+      case 'topup': if (!t.topup(pid, now, m.amount)) this.err(connId, 'cannotTopup'); break;
       case 'autoTopup': t.setAutoTopup(pid, m.on, now); break;
       case 'seat': if (!t.moveSeat(pid, m.seat)) this.err(connId, 'cannotMove'); break;
       case 'sitOut': t.sitOut(pid); break;

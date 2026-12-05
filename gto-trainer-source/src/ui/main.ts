@@ -1,5 +1,6 @@
 import './style.css';
 import { cardHTML, fmtChips, amountHTML as sharedAmountHTML, posTokenHTML } from './shared';
+import { loadWallet, type CashPort } from '../net/wallet';
 import { initPvp, pvpMainHTML, pvpSideHTML, pvpClick, pvpKey, pvpAfterRender, pvpBadge, pvpLinkCode } from './pvp';
 import { type Card, rankOf, suitOf, RANKS, SUIT_SYMBOLS, makeRng } from '../engine/cards';
 import { Hand, STREET_NAMES, type Action } from '../engine/game';
@@ -444,7 +445,7 @@ function persistCash() {
   const c = S.cash;
   if (!c) return;
   saveCashSession({
-    depth: c.depth, button: c.table.button, handNo: c.table.handNo, net: c.net.slice(-2000), ev: c.ev.slice(-2000),
+    depth: c.depth, button: c.table.button, handNo: c.table.handNo, net: c.net.slice(-2000), ev: c.ev.slice(-2000), inbox: c.table.inbox || undefined,
     seats: c.table.seats.map(x => ({ name: x.name, isHero: x.isHero, profile: x.profile, stack: x.stack, buyIn: x.buyIn, hud: { ...x.hud } })),
   });
 }
@@ -453,10 +454,53 @@ function restoreCash(sv: NonNullable<ReturnType<typeof loadCashSession>>) {
   sv.seats.forEach((x, i) => { Object.assign(table.seats[i], { stack: x.stack, buyIn: x.buyIn, hud: { ...emptyHud(), ...x.hud } as HudStats }); });
   table.button = sv.button;
   table.handNo = sv.handNo;
+  table.inbox = sv.inbox ?? 0;
   S.cash = { table, depth: sv.depth, net: sv.net ?? [], ev: sv.ev ?? [] };
   S.mode = 'cash';
   S.cashSetup = false;
 }
+// ---------------- chips carried to the friends table (shared wallet) ----------------
+/** A Cash hand is on the table (live, or parked while another tab is open): the hero stack can't be touched. */
+function cashHandRunning(): boolean {
+  if (!S.cash) return false;
+  const o = S.mode === 'cash' && !S.cashSetup ? { hand: S.hand, handOver: S.handOver } : (S.saved.cash as { hand?: Hand | null; handOver?: boolean } | undefined);
+  return !!o && !!o.hand && !o.handOver;
+}
+function heroCash(): { seat: { stack: number; buyIn: number }; depth: number; save(): void; flush(): void } | null {
+  if (S.cash) {
+    const t = S.cash.table, seat = t.seats.find(x => x.isHero);
+    return seat ? { seat, depth: S.cash.depth, save: persistCash, flush: () => { seat.stack += t.inbox; t.inbox = 0; } } : null;
+  }
+  const sv = loadCashSession(), seat = sv?.seats.find(x => x.isHero);
+  return sv && seat ? { seat, depth: sv.depth, save: () => saveCashSession(sv), flush: () => { seat.stack += sv.inbox ?? 0; sv.inbox = undefined; } } : null;
+}
+const cashPort: CashPort = {
+  balance() {
+    const h = heroCash();
+    if (!h) return null;
+    const inbox = S.cash ? S.cash.table.inbox : loadCashSession()?.inbox ?? 0;
+    return { stack: h.seat.stack + inbox, depth: h.depth * CASH_BB, busy: cashHandRunning() };
+  },
+  take(chips) {
+    const h = heroCash();
+    if (!h || cashHandRunning()) return false;
+    h.flush();
+    if (!Number.isSafeInteger(chips) || chips <= 0 || chips > h.seat.stack) return false;
+    h.seat.stack -= chips;
+    h.seat.buyIn -= chips; // not a loss: the chips are only away from this table
+    h.save();
+    return true;
+  },
+  settle(last, invested) {
+    const h = heroCash();
+    if (!h) return;
+    h.seat.buyIn += invested; // what went out (and any top-ups) is now bought in for good
+    if (S.cash && cashHandRunning()) S.cash.table.inbox += last;
+    else h.seat.stack += last;
+    h.save();
+  },
+};
+
 function nextCashHand() {
   const c = S.cash!;
   S.hand = c.table.startHand();
@@ -970,7 +1014,8 @@ function cashSetupHTML(): string {
       <div class="cfg-row"><span>Stack</span><select data-cash="depth">${[50, 100, 200].map(d => `<option value="${d}" ${c.depth === d ? 'selected' : ''}>${d}bb</option>`).join('')}</select></div>
       ${BOT_NAMES.map((nm, i) => `<div class="cfg-row"><span>${nm}</span><select data-cash="p${i}">${opts.map(([v, l]) => `<option value="${v}" ${c.profiles[i] === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`).join('')}
     </div>
-    <button class="btn primary" data-act="cash-start" style="margin-top:14px;width:100%">Bắt đầu phiên mới</button>
+    ${loadWallet() ? `<div class="note warn" style="margin-top:12px">Chip Cash của bạn đang ở bàn bạn bè. Rời bàn đó để chip về lại, rồi mới tạo được phiên mới (nếu không số chip mang sang sẽ không có chỗ về).</div>` : ''}
+    <button class="btn primary" data-act="cash-start" style="margin-top:14px;width:100%" ${loadWallet() ? 'disabled' : ''}>Bắt đầu phiên mới</button>
     ${saved && S.cash ? `<button class="btn" data-act="cash-resume" style="margin-top:8px;width:100%">Quay lại phiên đang chơi</button>` : ''}
     <div class="ptypes">${(['gto', 'nit', 'station', 'maniac'] as Profile[]).map(p => `<div><span class="ptag" style="--pc:${PROFILE_INFO[p].color}">${PROFILE_INFO[p].short}</span> ${PROFILE_INFO[p].exploit}</div>`).join('')}</div>
   </div>`;
@@ -1005,6 +1050,7 @@ function cashSessionHTML(): string {
     <div class="stats"><div><b>${hands}</b><span>Ván</span></div><div><b class="${net >= 0 ? 'pos' : 'neg'}">${per(net)}</b><span>bb/100</span></div><div><b>${per(ev)}</b><span>All-in EV</span></div><div><b>${net >= 0 ? '+' : ''}${net.toFixed(0)}</b><span>bb</span></div></div>
     ${lineChart([{ values: c.net, color: '#4fd1a5', label: 'Thắng thua' }, { values: c.ev, color: '#e6b450', label: 'All-in EV' }])}
     <div class="scroll" style="margin-top:10px"><table class="stt"><thead><tr><th>Người chơi</th><th class="num">VPIP</th><th class="num">PFR</th><th class="num">3bet</th><th class="num">AF</th><th class="num">bb</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${loadWallet() ? `<div class="note warn" style="margin-top:6px">Một phần chip Cash đang ở bàn bạn bè. Phần đó không tính thắng thua cho tới khi bạn rời bàn; lúc đó chip còn lại về Cash và kết quả bạn bè được cộng/trừ vào đây.</div>` : ''}
     <div class="note" style="margin-top:6px">HUD trên ghế: VPIP/PFR/3bet · số ván. All-in EV thay kết quả các ván all-in trước river bằng phần equity kỳ vọng.</div>
     <div class="sim"><button class="btn" data-act="cash-sim" ${S.simText.startsWith('Đang') ? 'disabled' : ''}>Kiểm tra bot: mô phỏng 1.000 ván bot đấu bot</button>${S.simText ? `<div class="note">${S.simText}</div>` : ''}</div>
   </div>`;
@@ -1324,7 +1370,7 @@ app.addEventListener('click', e => {
     case 'mode-review': enterReview(); break;
     case 'mode-pvp': enterPvp(); break;
     case 'mode-cash': enterCash(); break;
-    case 'cash-start': saveCashConfig(S.cashCfg); startCash(); break;
+    case 'cash-start': if (loadWallet()) break; saveCashConfig(S.cashCfg); startCash(); break;
     case 'cash-resume': S.cashSetup = false; if (!resumePlay('cash')) nextHand(); break;
     case 'cash-new': leavePlay(); S.cashSetup = true; S.mode = 'cash'; render(); break;
     case 'cash-sim': runCashSim(); break;
@@ -1420,6 +1466,7 @@ initPvp({
   render: () => render(),
   settings: () => ({ unit: S.set.unit, posColor: S.set.posColor, vibrate: S.set.vibrate, actionFx: S.set.actionFx }),
   isActive: () => S.mode === 'pvp',
+  cash: cashPort,
 });
 newTournament();
 if (pvpLinkCode()) enterPvp(); // opened from an invite link (?room=CODE)

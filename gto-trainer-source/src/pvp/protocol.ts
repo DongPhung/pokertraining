@@ -17,9 +17,9 @@ export type ActType = 'fold' | 'check' | 'call' | 'bet' | 'raise';
 export type HostCmd = 'start' | 'pause' | 'resume' | 'kick' | 'next' | 'addBot';
 
 export type ClientMsg =
-  | { t: 'hello'; name: string; token?: string; seat?: number }
+  | { t: 'hello'; name: string; token?: string; seat?: number; buyIn?: number }
   | { t: 'act'; handId: number; a: ActType; to?: number }
-  | { t: 'topup' }
+  | { t: 'topup'; amount?: number }
   | { t: 'autoTopup'; on: boolean }
   | { t: 'sitOut' }
   | { t: 'sitIn' }
@@ -31,7 +31,7 @@ export type ClientMsg =
 
 export type ErrorCode =
   | 'badMessage' | 'notJoined' | 'alreadyJoined' | 'badName' | 'seatTaken'
-  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'cannotMove' | 'slowDown' | 'cannotAddBot';
+  | 'noHand' | 'staleHand' | 'notYourTurn' | 'notSeated' | 'notHost' | 'cannotStart' | 'cannotTopup' | 'cannotMove' | 'slowDown' | 'cannotAddBot' | 'badBuyIn';
 
 export type ServerMsg =
   /** seat null: queued until a bot gives up its seat after the current hand */
@@ -79,14 +79,18 @@ export function parseClientMsg(raw: unknown): ClientMsg | null {
       if (typeof m.name !== 'string' || m.name.length > 64) return null;
       if (m.token !== undefined && (typeof m.token !== 'string' || m.token.length > 64)) return null;
       if (m.seat !== undefined && !isSeat(m.seat)) return null;
-      return { t: 'hello', name: m.name, token: m.token as string | undefined, seat: m.seat as number | undefined };
+      if (m.buyIn !== undefined && !isInt(m.buyIn)) return null;
+      return { t: 'hello', name: m.name, token: m.token as string | undefined, seat: m.seat as number | undefined, buyIn: m.buyIn as number | undefined };
     }
     case 'act': {
       if (!isInt(m.handId) || typeof m.a !== 'string' || !ACT_TYPES.includes(m.a)) return null;
       if (m.to !== undefined && (!isInt(m.to) || m.to < 0)) return null;
       return { t: 'act', handId: m.handId, a: m.a as ActType, to: m.to as number | undefined };
     }
-    case 'topup': case 'sitOut': case 'sitIn': case 'leave':
+    case 'topup':
+      if (m.amount !== undefined && !isInt(m.amount)) return null;
+      return { t: 'topup', amount: m.amount as number | undefined };
+    case 'sitOut': case 'sitIn': case 'leave':
       return { t: m.t };
     case 'seat':
       return isSeat(m.seat) ? { t: 'seat', seat: m.seat } : null;

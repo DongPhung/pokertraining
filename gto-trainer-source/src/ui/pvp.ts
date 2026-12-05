@@ -5,15 +5,18 @@
  */
 import { STREET_NAMES } from '../engine/game';
 import type { Card } from '../engine/cards';
-import { PvpClient, createRoom, serverBase, DEFAULT_SERVER, type EndReason } from '../net/client';
+import { PvpClient, createRoom, serverBase, DEFAULT_SERVER, hasRoomToken, type EndReason } from '../net/client';
+import { loadWallet, saveWallet, clearWallet, type CashPort } from '../net/wallet';
 import { EMOJIS, normalizeRoomCode } from '../pvp/protocol';
-import { PVP_BB, PVP_SEATS, PVP_STACK, ACTION_MS, type TableView, type PublicSeat } from '../pvp/table';
+import { PVP_BB, PVP_SEATS, PVP_STACK, PVP_MIN_BUYIN, PVP_MAX_BUYIN, ACTION_MS, type TableView, type PublicSeat } from '../pvp/table';
 import { cardHTML, fmtChips, amountHTML, posTokenHTML, escapeHTML } from './shared';
 
 export interface PvpHost {
   render(): void;
   settings(): { unit: string; posColor: boolean; vibrate: boolean; actionFx: boolean };
   isActive(): boolean;
+  /** the Cash session's hero stack, shared with this screen */
+  cash: CashPort;
 }
 
 const NAME_KEY = 'gtoft.pvp.name';
@@ -25,6 +28,12 @@ const P = {
   client: null as PvpClient | null,
   name: lsGet(NAME_KEY) ?? '',
   code: '',
+  /** bring Cash chips to the table (when there are some) */
+  useWallet: true,
+  /** chips (bb) typed in the buy-in box; kept across re-renders */
+  buyInBB: 0,
+  /** chips asked for in the join that is being sent; taken out of Cash once the server accepts */
+  pendingBuyIn: undefined as number | undefined,
   busy: false,
   msg: '',
   popup: null as null | { title: string; text: string },
@@ -56,6 +65,45 @@ export function initPvp(host: PvpHost) {
   P.host = host;
   const q = new URLSearchParams(location.search).get('room');
   if (q) P.code = normalizeRoomCode(q) ?? '';
+  // chips left at a table from an earlier visit (app closed, tab gone): bring them home
+  const w = loadWallet();
+  if (w && !hasRoomToken(w.code)) settleWallet();
+}
+
+// ------------------------------------------------------------------ wallet (Cash chips <-> friends table)
+
+/** Chips on their way back to Cash from the table in `code`, and the net result of the stay (chips). */
+function settleWallet(): void {
+  const w = loadWallet();
+  if (!w) return;
+  clearWallet(); // first: never pay out twice
+  P.host!.cash.settle(w.last, w.invested);
+  const d = w.last - w.invested;
+  P.msg = `Đã trả ${fmtBB(w.last)} về Cash (${d >= 0 ? '+' : '−'}${fmtBB(Math.abs(d))} so với lúc mang sang).`;
+}
+const fmtBB = (chips: number) => `${(chips / PVP_BB).toFixed(1).replace(/\.0$/, '')}bb`;
+
+/** Keep the wallet record in step with the table: last stack seen, and top-ups (new buy-ins). */
+function trackWallet(c: PvpClient) {
+  const w = loadWallet();
+  if (!w || w.code !== c.code) return;
+  const v = c.view;
+  const me = v && v.you !== null ? v.seats[v.you] : null;
+  if (!me) return;
+  let dirty = false;
+  if (me.invested > w.invested) { w.invested = me.invested; dirty = true; }
+  if (me.stack !== w.last) { w.last = me.stack; dirty = true; }
+  if (dirty) saveWallet(w);
+}
+
+/** The buy-in the lobby is offering from the Cash session, or why not. */
+function walletOffer(): { ok: true; maxBB: number; minBB: number } | { ok: false; why: string } {
+  const b = P.host!.cash.balance();
+  if (!b) return { ok: false, why: 'Chưa có phiên Cash để mang chip sang. Bạn vào bàn với 200BB ảo.' };
+  if (b.busy) return { ok: false, why: 'Đang có ván Cash dở. Chơi xong ván đó rồi mới mang chip sang được; bây giờ bạn vào bàn với 200BB ảo.' };
+  const max = Math.min(b.stack, PVP_MAX_BUYIN);
+  if (max < PVP_MIN_BUYIN) return { ok: false, why: `Chip Cash còn ${fmtBB(b.stack)}, chưa đủ ${fmtBB(PVP_MIN_BUYIN)} để mang sang. Bạn vào bàn với 200BB ảo.` };
+  return { ok: true, minBB: PVP_MIN_BUYIN / PVP_BB, maxBB: Math.floor(max / PVP_BB) };
 }
 
 /** The page opened with ?room=CODE */
@@ -71,6 +119,11 @@ const inRoom = () => !!P.client && (P.client.status === 'open' || P.client.statu
 
 function changed() {
   const c = P.client!;
+  if (c.status === 'ended') {
+    // another tab/device took the seat over ('replaced'): the chips are still at the table, theirs to bring home
+    const w = loadWallet();
+    if (w && w.code === c.code && c.ended !== 'replaced') settleWallet();
+  } else trackWallet(c);
   if (c.status === 'ended' && c.ended && c.ended !== 'left') P.popup = END_TEXT[c.ended];
   if (c.status === 'ended') stopTicker();
   else startTicker();
@@ -162,12 +215,24 @@ function slotsNow(): XY[] {
 
 // ------------------------------------------------------------------ render: lobby
 
+function walletHTML(): string {
+  const o = walletOffer();
+  if (!o.ok) return `<div class="note">${o.why}</div>`;
+  const bb = Math.min(o.maxBB, Math.max(o.minBB, P.buyInBB || Math.min(o.maxBB, 200)));
+  return `<div class="pvp-wallet">
+    <label class="pvp-check"><input type="checkbox" id="pvp-wallet" ${P.useWallet ? 'checked' : ''}> <span>Mang chip từ Cash sang <small>(có ${fmtBB(P.host!.cash.balance()!.stack)})</small></span></label>
+    ${P.useWallet ? `<label class="pvp-field"><span>Số chip mang vào (${o.minBB}–${o.maxBB}bb)</span><input id="pvp-buyin" type="number" inputmode="numeric" min="${o.minBB}" max="${o.maxBB}" step="1" value="${bb}"></label>
+    <div class="note">Rời bàn thì chip còn lại về Cash; thắng thua ở đây tính vào Cash. Không mang thì vào bàn với 200BB ảo như cũ.</div>` : '<div class="note">Bạn vào bàn với 200BB ảo, không liên quan Cash.</div>'}
+  </div>`;
+}
+
 function lobbyHTML(): string {
   const base = serverBase();
   return `<div class="pvp-lobby panel">
     <h3>Chơi với bạn bè</h3>
-    <div class="note">Tối đa 8 người một bàn · blind 50/100 · vào bàn 200BB, hết chip top-up 200BB · thoát là mất chip · không có trainer.</div>
+    <div class="note">Tối đa 8 người một bàn · blind 50/100 · vào bàn 200BB (hoặc chip mang từ Cash), hết chip thì top-up · thoát giữa ván là mất số chip đã cược · không có trainer.</div>
     <label class="pvp-field"><span>Tên của bạn</span><input id="pvp-name" maxlength="16" autocomplete="nickname" placeholder="Ví dụ: Dong" value="${escapeHTML(P.name)}"></label>
+    ${walletHTML()}
     ${P.code ? `<div class="pvp-invite">Bạn được mời vào phòng <b>${P.code}</b></div>` : ''}
     <div class="pvp-join">
       <input id="pvp-code" maxlength="6" autocapitalize="characters" autocomplete="off" placeholder="Mã phòng" value="${escapeHTML(P.code)}">
@@ -394,7 +459,7 @@ function actionsHTML(v: TableView | null): string {
   }
 
   let main = '';
-  const topup = me?.needsTopup ? `<button class="btn primary" data-act="pvp-topup">Top-up ${PVP_STACK / PVP_BB}BB<small>bạn đã hết chip</small></button>` : '';
+  const topup = me?.needsTopup ? `<button class="btn primary" data-act="pvp-topup">Top-up ${topupChips(c) / PVP_BB}BB<small>${loadWallet()?.code === c.code ? 'tính vào Cash như một lần mua thêm' : 'bạn đã hết chip'}</small></button>` : '';
   if (topup && v.phase !== 'between') {
     main = topup;
   } else if (!v.started) {
@@ -459,7 +524,10 @@ function overlaysHTML(): string {
   if (P.confirm) {
     const k = P.confirm;
     const title = k.kind === 'leave' ? 'Rời phòng?' : `Mời ${escapeHTML(k.name)} ra?`;
-    const text = k.kind === 'leave' ? 'Bạn sẽ mất số chip đang có và lịch sử của phòng này. Vào lại sẽ bắt đầu với 200BB.' : 'Người này mất ghế và số chip đang có.';
+    const carried = k.kind === 'leave' && loadWallet() !== null;
+    const text = k.kind === 'leave'
+      ? (carried ? 'Chip còn lại trên bàn sẽ về Cash (chip đã cược trong ván đang chơi thì mất). Lịch sử của phòng này sẽ bị xoá.' : 'Bạn sẽ mất số chip đang có và lịch sử của phòng này. Vào lại sẽ bắt đầu với 200BB.')
+      : 'Người này mất ghế và số chip đang có.';
     out += `<div class="modal-bg"><div class="modal"><h2>${title}</h2><div class="note">${text}</div>
       <div class="row"><button class="btn" data-act="pvp-confirm-no">Thôi</button><button class="btn fold" data-act="pvp-confirm-yes">${k.kind === 'leave' ? 'Rời phòng' : 'Mời ra'}</button></div></div></div>`;
   }
@@ -487,6 +555,11 @@ export function pvpSideHTML(): string {
 export function pvpAfterRender(root: HTMLElement) {
   const sl = root.querySelector<HTMLInputElement>('#pvp-slider');
   if (sl) sl.addEventListener('input', () => { P.raiseTo = Number(sl.value); updateRaise(root); });
+  const wc = root.querySelector<HTMLInputElement>('#pvp-wallet');
+  if (wc) wc.addEventListener('change', () => { P.useWallet = wc.checked; P.host!.render(); });
+  // typing in the buy-in box must not re-render the page (that closes the Android keyboard)
+  const bi = root.querySelector<HTMLInputElement>('#pvp-buyin');
+  if (bi) bi.addEventListener('input', () => { P.buyInBB = Number(bi.value) || 0; });
   tick();
 }
 
@@ -520,12 +593,41 @@ function readName(root: ParentNode): string | null {
   return name;
 }
 
-function connect(code: string, name: string) {
+/** Chips to bring from Cash: a number, undefined (play with the virtual 200BB), or null (typed value is wrong). */
+function readBuyIn(root: ParentNode): number | undefined | null {
+  const o = walletOffer();
+  if (!o.ok || !P.useWallet) return undefined;
+  const raw = Number(root.querySelector<HTMLInputElement>('#pvp-buyin')?.value ?? P.buyInBB);
+  if (!Number.isFinite(raw) || raw < o.minBB || raw > o.maxBB) {
+    P.msg = `Số chip mang vào phải từ ${o.minBB} đến ${o.maxBB}bb.`;
+    P.host!.render();
+    return null;
+  }
+  P.buyInBB = Math.floor(raw);
+  return P.buyInBB * PVP_BB;
+}
+
+function connect(code: string, name: string, buyIn?: number) {
   P.client ??= new PvpClient(changed);
+  P.client.onWelcome = resumed => {
+    if (resumed) return;
+    // a brand-new seat: first bring home chips left by an earlier stay, then take the new buy-in out of Cash
+    if (loadWallet()) settleWallet();
+    const want = P.pendingBuyIn;
+    P.pendingBuyIn = undefined;
+    if (want === undefined) return;
+    if (P.host!.cash.take(want)) saveWallet({ code: P.client!.code, invested: want, last: want });
+    else {
+      // Cash changed under us (a hand started, chips gone): do not sit on chips that are not ours
+      P.client!.leave();
+      P.msg = 'Chip Cash đã thay đổi, chưa mang sang được. Thử lại.';
+    }
+  };
+  P.pendingBuyIn = buyIn;
   if (new URLSearchParams(location.search).has('debug')) (window as unknown as { __pvp: PvpClient }).__pvp = P.client;
   P.seenCards.clear(); P.seenActs.clear(); P.raiseKey = '';
   P.msg = '';
-  P.client.join(code, name);
+  P.client.join(code, name, undefined, buyIn);
   const url = new URL(location.href);
   url.searchParams.set('room', code);
   history.replaceState(null, '', url.toString());
@@ -553,6 +655,14 @@ function act(type: 'fold' | 'check' | 'call' | 'raise') {
   P.sizingOpen = false;
 }
 
+/** Top-up size: 200BB, or for Cash chips a fresh buy-in of the Cash table's depth. */
+function topupChips(c: PvpClient): number {
+  if (loadWallet()?.code !== c.code) return PVP_STACK;
+  const d = P.host!.cash.balance()?.depth ?? PVP_STACK;
+  return Math.min(PVP_MAX_BUYIN, Math.max(PVP_MIN_BUYIN, d));
+}
+function topupMsg(c: PvpClient) { return loadWallet()?.code === c.code ? { t: 'topup' as const, amount: topupChips(c) } : { t: 'topup' as const }; }
+
 /** Handle a click inside the PvP screen. Returns false if main should handle it. */
 export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
   const a = el.dataset.act ?? '';
@@ -561,8 +671,9 @@ export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
   switch (a) {
     case 'pvp-create': {
       const name = readName(root); if (!name) break;
+      const buyIn = readBuyIn(root); if (buyIn === null) break;
       P.busy = true; P.msg = ''; P.host!.render();
-      createRoom().then(code => { P.busy = false; P.code = code; connect(code, name); })
+      createRoom().then(code => { P.busy = false; P.code = code; connect(code, name, buyIn); })
         .catch(() => { P.busy = false; P.msg = 'Không tạo được phòng: không kết nối được máy chủ. Kiểm tra mạng rồi thử lại.'; P.host!.render(); });
       break;
     }
@@ -571,8 +682,9 @@ export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
       const raw = root.querySelector<HTMLInputElement>('#pvp-code')?.value ?? '';
       const code = normalizeRoomCode(raw);
       if (!code) { P.msg = 'Mã phòng gồm 6 ký tự (chữ và số).'; P.host!.render(); break; }
+      const buyIn = readBuyIn(root); if (buyIn === null) break;
       P.code = code;
-      connect(code, name);
+      connect(code, name, buyIn);
       break;
     }
     case 'pvp-seat': c?.send({ t: 'seat', seat: Number(el.dataset.seat) }); break;
@@ -580,7 +692,7 @@ export function pvpClick(el: HTMLElement, root: HTMLElement): boolean {
     case 'pvp-pause': c?.send({ t: 'host', cmd: 'pause' }); break;
     case 'pvp-resume': c?.send({ t: 'host', cmd: 'resume' }); break;
     case 'pvp-next': c?.send({ t: 'host', cmd: 'next' }); break;
-    case 'pvp-topup': c?.send({ t: 'topup' }); break;
+    case 'pvp-topup': c?.send(topupMsg(c)); break;
     case 'pvp-sitout': c?.send({ t: 'sitOut' }); break;
     case 'pvp-sitin': c?.send({ t: 'sitIn' }); break;
     case 'pvp-fold': act('fold'); break;

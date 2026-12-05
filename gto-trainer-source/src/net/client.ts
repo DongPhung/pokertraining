@@ -33,6 +33,8 @@ export function serverBase(): string {
 
 const wsBase = (base: string) => base.replace(/^http/, 'ws');
 const tokenKey = (code: string) => `pvp.token.${code}`;
+/** this tab still holds a seat token for the room (the page may have been reloaded) */
+export function hasRoomToken(code: string): boolean { try { return sessionStorage.getItem(tokenKey(code)) !== null; } catch { return false; } }
 const histKey = (code: string) => `pvp.hist.${code}`;
 const ss = {
   get(k: string): string | null { try { return sessionStorage.getItem(k); } catch { return null; } },
@@ -70,7 +72,10 @@ export class PvpClient {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private wantSeat: number | undefined;
+  private wantBuyIn: number | undefined;
   private lastSeen = 0;
+  /** called when the server accepts us; `resumed` = same seat as before (no new buy-in) */
+  onWelcome: ((resumed: boolean) => void) | null = null;
 
   constructor(private onChange: () => void, private base = serverBase()) {
     document.addEventListener('visibilitychange', () => {
@@ -84,13 +89,14 @@ export class PvpClient {
   get token(): string | null { return this.code ? ss.get(tokenKey(this.code)) : null; }
 
   /** Join (or resume, if this tab has a token for the room). */
-  join(rawCode: string, name: string, seat?: number): boolean {
+  join(rawCode: string, name: string, seat?: number, buyIn?: number): boolean {
     const code = normalizeRoomCode(rawCode);
     if (!code) return false;
     this.stop();
     this.code = code;
     this.name = name;
     this.wantSeat = seat;
+    this.wantBuyIn = buyIn;
     this.ended = null;
     this.lastError = null;
     this.view = null;
@@ -139,7 +145,7 @@ export class PvpClient {
     ws.onopen = () => {
       this.lastSeen = Date.now();
       const token = this.token ?? undefined;
-      this.send({ t: 'hello', name: this.name, token, seat: token ? undefined : this.wantSeat });
+      this.send({ t: 'hello', name: this.name, token, seat: token ? undefined : this.wantSeat, buyIn: token ? undefined : this.wantBuyIn });
       this.ping();
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => this.ping(), PING_MS);
@@ -204,6 +210,7 @@ export class PvpClient {
         this.seat = m.seat ?? -1;
         this.status = 'open';
         this.retry = 0;
+        this.onWelcome?.(m.resumed);
         break;
       case 'state':
         this.view = m.v;
