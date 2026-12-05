@@ -81,7 +81,7 @@ function settleWallet(): void {
   const d = w.last - w.invested;
   P.msg = `Đã trả ${fmtBB(w.last)} về Cash (${d >= 0 ? '+' : '−'}${fmtBB(Math.abs(d))} so với lúc mang sang).`;
 }
-const fmtBB = (chips: number) => `${(chips / PVP_BB).toFixed(1).replace(/\.0$/, '')}bb`;
+const fmtBB = (chips: number) => `${(Math.floor(chips / (PVP_BB / 10)) / 10).toFixed(1).replace(/\.0$/, '')}bb`;
 
 /** Keep the wallet record in step with the table: last stack seen, and top-ups (new buy-ins). */
 function trackWallet(c: PvpClient) {
@@ -102,7 +102,7 @@ function walletOffer(): { ok: true; maxBB: number; minBB: number } | { ok: false
   if (!b) return { ok: false, why: 'Chưa có phiên Cash để mang chip sang. Bạn vào bàn với 200BB ảo.' };
   if (b.busy) return { ok: false, why: 'Đang có ván Cash dở. Chơi xong ván đó rồi mới mang chip sang được; bây giờ bạn vào bàn với 200BB ảo.' };
   const max = Math.min(b.stack, PVP_MAX_BUYIN);
-  if (max < PVP_MIN_BUYIN) return { ok: false, why: `Chip Cash còn ${fmtBB(b.stack)}, chưa đủ ${fmtBB(PVP_MIN_BUYIN)} để mang sang. Bạn vào bàn với 200BB ảo.` };
+  if (max < PVP_MIN_BUYIN) return { ok: false, why: `Chip Cash còn ${fmtBB(b.stack)}, chưa đủ ${fmtBB(PVP_MIN_BUYIN)} để mang sang. Bạn vào bàn với 200BB khởi đầu (ảo, không lấy từ Cash).` };
   return { ok: true, minBB: PVP_MIN_BUYIN / PVP_BB, maxBB: Math.floor(max / PVP_BB) };
 }
 
@@ -659,7 +659,7 @@ function act(type: 'fold' | 'check' | 'call' | 'raise') {
 function topupChips(c: PvpClient): number {
   if (loadWallet()?.code !== c.code) return PVP_STACK;
   const d = P.host!.cash.balance()?.depth ?? PVP_STACK;
-  return Math.min(PVP_MAX_BUYIN, Math.max(PVP_MIN_BUYIN, d));
+  return d < PVP_MIN_BUYIN ? PVP_STACK : Math.min(PVP_MAX_BUYIN, d); // under 100BB: start again from 200BB
 }
 function topupMsg(c: PvpClient) { return loadWallet()?.code === c.code ? { t: 'topup' as const, amount: topupChips(c) } : { t: 'topup' as const }; }
 

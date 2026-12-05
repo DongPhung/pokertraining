@@ -61,10 +61,10 @@ describe('PvP variable buy-in (chips carried from Cash)', () => {
 
   it('net is measured against what the player brought', () => {
     const t = new PvpTable({ now: T0, randInt: seeded(2), timing: FAST });
-    t.join('a', 'An', 0, T0, 5_000);
+    t.join('a', 'An', 0, T0, 15_000);
     t.join('b', 'Bo', 1, T0);
     const v = t.viewFor('a');
-    expect(v.seats[0]!.invested).toBe(5_000);
+    expect(v.seats[0]!.invested).toBe(15_000);
     expect(v.seats[0]!.net).toBe(0);
     expect(v.seats[1]!.net).toBe(0);
   });
@@ -75,21 +75,21 @@ describe('PvP variable buy-in (chips carried from Cash)', () => {
     for (let i = 0; i < 7; i++) t.addBot('h', undefined, T0);
     t.start('h', T0);
     expect(t.isFull).toBe(true);
-    const r = t.join('n', 'Newbie', undefined, T0, 8_000);
+    const r = t.join('n', 'Newbie', undefined, T0, 18_000);
     expect(r.ok).toBe(true);
     // finish hands until the bot has given up its seat
     let now = T0;
     for (let i = 0; i < 40 && !t.player('n'); i++) now = playHands(t, now, 1);
     expect(t.player('n')).not.toBeNull();
-    expect(investedOf(t.player('n')!)).toBe(8_000); // (the stack may already have moved: a hand can start at once)
+    expect(investedOf(t.player('n')!)).toBe(18_000); // (the stack may already have moved: a hand can start at once)
     expect(t.player('n')!.wallet).toBe(true);
     conserved(t);
   });
 
   it('chips are conserved over many hands with mixed buy-ins and bots', () => {
     const t = new PvpTable({ now: T0, randInt: seeded(5), timing: FAST });
-    t.join('a', 'An', 0, T0, 3_000);
-    t.join('b', 'Bo', 1, T0, 40_000);
+    t.join('a', 'An', 0, T0, 10_000);
+    t.join('b', 'Bo', 1, T0, 400_000);
     t.join('c', 'Chi', 2, T0);
     t.addBot('a', undefined, T0);
     t.start('a', T0);
@@ -99,17 +99,17 @@ describe('PvP variable buy-in (chips carried from Cash)', () => {
 
   it('wallet players top up an amount they choose; others always get 200BB', () => {
     const t = new PvpTable({ now: T0, randInt: seeded(6), timing: FAST });
-    t.join('w', 'Ví', 0, T0, 6_000);
+    t.join('w', 'Ví', 0, T0, 16_000);
     t.join('v', 'Ảo', 1, T0);
     for (const id of ['w', 'v']) { t.player(id)!.stack = 0; }
-    t.totalBoughtIn -= 6_000 + PVP_STACK; // pretend those chips went to the others
+    t.totalBoughtIn -= 16_000 + PVP_STACK; // pretend those chips went to the others
     // the wallet player must name the amount, and it must be valid
     expect(t.topup('w', T0)).toBe(false);
     expect(t.topup('w', T0, 1)).toBe(false);
     expect(t.topup('w', T0, PVP_MAX_BUYIN + 1)).toBe(false);
-    expect(t.topup('w', T0, 10_000)).toBe(true);
-    expect(t.player('w')!.stack).toBe(10_000);
-    expect(investedOf(t.player('w')!)).toBe(16_000);
+    expect(t.topup('w', T0, 20_000)).toBe(true);
+    expect(t.player('w')!.stack).toBe(20_000);
+    expect(investedOf(t.player('w')!)).toBe(36_000);
     expect(t.player('w')!.buyIns).toBe(2);
     // virtual players ignore any amount
     expect(t.topup('v', T0, 999_999)).toBe(true);
@@ -119,7 +119,7 @@ describe('PvP variable buy-in (chips carried from Cash)', () => {
 
   it('carried chips are never topped up automatically', () => {
     const t = new PvpTable({ now: T0, randInt: seeded(7), timing: FAST });
-    t.join('w', 'Ví', 0, T0, 6_000);
+    t.join('w', 'Ví', 0, T0, 16_000);
     t.setAutoTopup('w', true, T0);
     expect(t.player('w')!.autoTopup).toBe(false);
   });
@@ -164,10 +164,10 @@ describe('PvP buy-in over the wire', () => {
 
   it('hello with a buy-in seats the player with exactly that stack', () => {
     const { io, room, send } = mk();
-    room.open('c0', T0); send('c0', { t: 'hello', name: 'A', buyIn: 7_500 });
+    room.open('c0', T0); send('c0', { t: 'hello', name: 'A', buyIn: 17_500 });
     const st = [...io.out].reverse().find(m => m.t === 'state') as Extract<ServerMsg, { t: 'state' }>;
-    expect(st.v.seats[0]!.stack).toBe(7_500);
-    expect(st.v.seats[0]!.invested).toBe(7_500);
+    expect(st.v.seats[0]!.stack).toBe(17_500);
+    expect(st.v.seats[0]!.invested).toBe(17_500);
   });
 
   it('hello with a bad buy-in is refused and nobody sits down', () => {
@@ -180,14 +180,14 @@ describe('PvP buy-in over the wire', () => {
 
   it('a wallet player tops up with the amount in the message', () => {
     const { room, send } = mk();
-    room.open('c0', T0); send('c0', { t: 'hello', name: 'A', buyIn: 7_500 });
+    room.open('c0', T0); send('c0', { t: 'hello', name: 'A', buyIn: 17_500 });
     room.open('c1', T0); send('c1', { t: 'hello', name: 'B' });
     const a = room.table.players.find(p => p.name === 'A')!;
-    a.stack = 0; room.table.totalBoughtIn -= 7_500;
+    a.stack = 0; room.table.totalBoughtIn -= 17_500;
     send('c0', { t: 'topup' });
     expect(a.stack).toBe(0); // no amount: refused
-    send('c0', { t: 'topup', amount: 9_000 });
-    expect(a.stack).toBe(9_000);
+    send('c0', { t: 'topup', amount: 19_000 });
+    expect(a.stack).toBe(19_000);
   });
 });
 

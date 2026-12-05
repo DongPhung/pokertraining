@@ -18,8 +18,8 @@ export const PVP_SB = 50;
 export const PVP_BB = 100;
 export const PVP_STACK = 200 * PVP_BB; // 200BB
 /** Buy-in a player may bring from their Cash session (self-declared: the server has no accounts). */
-export const PVP_MIN_BUYIN = 10 * PVP_BB;
-export const PVP_MAX_BUYIN = 400 * PVP_BB;
+export const PVP_MIN_BUYIN = 100 * PVP_BB;
+export const PVP_MAX_BUYIN = 5000 * PVP_BB;
 export const validBuyIn = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= PVP_MIN_BUYIN && n <= PVP_MAX_BUYIN;
 export const ACTION_MS = 30_000;
 export const RECONNECT_MS = 120_000;
