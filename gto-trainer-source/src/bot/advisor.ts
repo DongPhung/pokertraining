@@ -3,6 +3,7 @@ import { evaluate } from '../engine/evaluator';
 import { classOf } from '../gto/handclass';
 import { eqVsRange, STRENGTH_PCT, topRange } from '../gto/equity';
 import { solvePushFold, type PushFoldSpot } from '../gto/pushfold';
+import { canonField } from '../gto/fieldIcm';
 import { solvePreflop, OF, OR, OS, RF, RC, RS } from '../gto/preflop';
 import { cashAdvice, type CashCtx } from './cashAdvisor';
 import type { Profile } from './profiles';
@@ -81,7 +82,16 @@ export interface Advice {
 }
 
 export interface AdvisorCtx {
-  payouts: number[]; // remaining payouts as fraction of prize pool (index 0 = 1st)
+  /**
+   * remaining payouts as fraction of prize pool (index 0 = 1st). Final table: places of the players at
+   * this table. Multi-table tournament (with `field`): the places still to be paid in the whole tournament.
+   */
+  payouts: number[];
+  /**
+   * multi-table tournament: stacks of every alive player NOT at this table, frozen at the start of the hand
+   * (any order; rounded / sorted internally). Absent = final table / single-table ICM (icm()).
+   */
+  field?: number[];
   rng: () => number;
   cash?: CashCtx;
   /** tournament: each hand seat's bot type (hidden from the player); cash uses cash.profiles instead */
@@ -100,8 +110,11 @@ function preflopVoluntary(h: Hand) {
   return h.log.filter(a => a.street === 0 && (a.type === 'call' || a.type === 'bet' || a.type === 'raise'));
 }
 
-export function pushFoldSpot(h: Hand, payouts: number[]): PushFoldSpot {
-  return { stacks: h.startStacks.slice(), button: h.button, sb: h.sb, bb: h.bb, ante: h.ante, payouts: payouts.slice(0, h.n) };
+export function pushFoldSpot(h: Hand, payouts: number[], field?: readonly number[]): PushFoldSpot {
+  const spot: PushFoldSpot = { stacks: h.startStacks.slice(), button: h.button, sb: h.sb, bb: h.bb, ante: h.ante, payouts: payouts.slice(0, h.n) };
+  const f = field ? canonField(field) : [];
+  if (f.length) { spot.payouts = payouts.slice(0, h.n + f.length); spot.field = f; }
+  return spot;
 }
 
 /** Effective stack in BB for an opener at `seat` (vs players still to act behind). */
@@ -123,7 +136,7 @@ export function regimeOf(h: Hand, seat: number): 'pushfold' | 'preflop' | 'none'
 }
 
 /** Spots (as JSON-able inputs) that may be needed this hand — used to pre-solve in a worker. */
-export function neededSolves(h: Hand, payouts: number[]): { pushfold: boolean; preflop: boolean; spot: PushFoldSpot } {
+export function neededSolves(h: Hand, payouts: number[], field?: readonly number[]): { pushfold: boolean; preflop: boolean; spot: PushFoldSpot } {
   let pushfold = false, preflop = false;
   for (let s = 0; s < h.n; s++) {
     if (s === h.bbSeat) continue;
@@ -131,15 +144,18 @@ export function neededSolves(h: Hand, payouts: number[]): { pushfold: boolean; p
     if (r === 'pushfold') pushfold = true;
     if (r === 'preflop') preflop = true;
   }
-  return { pushfold, preflop, spot: pushFoldSpot(h, payouts) };
+  return { pushfold, preflop, spot: pushFoldSpot(h, payouts, field) };
 }
 
-/** Fictitious play leaves residual mixing; snap to the best action when its EV lead is clear (> $0.2 / $1000). */
-function snapMany(freqs: number[], evs: number[]): number[] {
+/**
+ * Fictitious play leaves residual mixing; snap to the best action when its EV lead is clear (> $0.2 / $1000;
+ * multi-table: $0.2 per $1000 of the table's own equity, `eps`).
+ */
+function snapMany(freqs: number[], evs: number[], eps = 0.0002): number[] {
   let b = 0;
   for (let i = 1; i < evs.length; i++) if (evs[i] > evs[b]) b = i;
   const second = Math.max(...evs.filter((_, i) => i !== b), -Infinity);
-  if (evs[b] - second > 0.0002) return evs.map((_, i) => (i === b ? 1 : 0));
+  if (evs[b] - second > eps) return evs.map((_, i) => (i === b ? 1 : 0));
   const s = freqs.reduce((a, x) => a + x, 0) || 1;
   return freqs.map(f => f / s);
 }
@@ -169,8 +185,12 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
   if (h.street !== 0) return null;
   const L = h.legal();
   const vol = preflopVoluntary(h);
-  const spot = pushFoldSpot(h, ctx.payouts);
+  const spot = pushFoldSpot(h, ctx.payouts, ctx.field);
   const others = (except: number[]) => h.folded.every((f, i) => f || except.includes(i));
+  // snap threshold relative to the $ the table holds (multi-table only; final table keeps $0.0002)
+  const sum = (v: number[]) => v.reduce((a, x) => a + x, 0);
+  const pfEps = (pf: ReturnType<typeof solvePushFold>) => (spot.field ? 0.0002 * sum(pf.evaluateCached().open[0]) : undefined);
+  const psEps = (ps: ReturnType<typeof solvePreflop>) => (spot.field ? 0.0002 * sum(ps.evaluateCached().openV[0]) : undefined);
 
   // 1) folded to me: open
   if (vol.length === 0) {
@@ -181,7 +201,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
       const pf = solvePushFold(spot, PUSHFOLD_ITERS);
       const k = pf.order.indexOf(seat);
       const ev = pf.openerEV(pf.evaluateCached(), k, hc);
-      const [fF, fS] = snapMany([1 - pf.push[k][hc], pf.push[k][hc]], [ev.fold, ev.push]);
+      const [fF, fS] = snapMany([1 - pf.push[k][hc], pf.push[k][hc]], [ev.fold, ev.push], pfEps(pf));
       return {
         source: 'solver', kind: 'open', handClass: hc, exact: true,
         note: `Push/fold Nash có ICM (${eff}bb hiệu dụng)`,
@@ -197,7 +217,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
       const k = ps.order.indexOf(seat);
       const ev = ps.openerEV(ps.evaluateCached(), k, hc);
       const o = ps.open[k];
-      const f = snapMany([o[OF][hc], o[OR][hc], o[OS][hc]], ev);
+      const f = snapMany([o[OF][hc], o[OR][hc], o[OS][hc]], ev, psEps(ps));
       const R = Math.min(L.maxTo, Math.max(L.minTo, ps.raiseTo[k]));
       return {
         source: 'solver', kind: 'open', handClass: hc,
@@ -226,7 +246,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
         const k = pf.order.indexOf(opener), m = pf.order.indexOf(seat);
         if (m <= k) return null;
         const ev = pf.callerEV(pf.evaluateCached(), k, m, hc);
-        const [fF, fC] = snapMany([1 - pf.call[k][m][hc], pf.call[k][m][hc]], [ev.fold, ev.call]);
+        const [fF, fC] = snapMany([1 - pf.call[k][m][hc], pf.call[k][m][hc]], [ev.fold, ev.call], pfEps(pf));
         return {
           source: 'solver', kind: 'call', handClass: hc, exact: true, note: 'Gọi all-in theo Nash push/fold có ICM',
           options: [
@@ -240,7 +260,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
       const k = ps.order.indexOf(opener), m = ps.order.indexOf(seat);
       if (m <= k) return null;
       const ev = ps.pushCallEV(ps.evaluateCached(), k, m, hc);
-      const [fF, fC] = snapMany([1 - ps.vsPush[k][m][hc], ps.vsPush[k][m][hc]], ev);
+      const [fF, fC] = snapMany([1 - ps.vsPush[k][m][hc], ps.vsPush[k][m][hc]], ev, psEps(ps));
       return {
         source: 'solver', kind: 'call', handClass: hc, note: 'Gọi open-shove theo preflop solver có ICM',
         options: [
@@ -257,7 +277,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
     const ev = ps.responderEV(ps.evaluateCached(), k, m, hc);
     const v = ps.vsRaise[k][m];
     const canShove = ps.canShove[k][m] && L.canRaise;
-    const f = snapMany([v[RF][hc], v[RC][hc], canShove ? v[RS][hc] : 0], canShove ? ev : [ev[0], ev[1], -Infinity]);
+    const f = snapMany([v[RF][hc], v[RC][hc], canShove ? v[RS][hc] : 0], canShove ? ev : [ev[0], ev[1], -Infinity], psEps(ps));
     const opts: AdviceOption[] = [
       { key: 'call', label: 'Call', action: { type: 'call' }, freq: f[RC], ev: ev[RC] },
     ];
@@ -278,7 +298,7 @@ function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advic
     const k = ps.order.indexOf(seat), m = ps.order.indexOf(vol[1].seat);
     if (m <= k) return null;
     const ev = ps.reshoveEV(ps.evaluateCached(), k, m, hc);
-    const [fF, fC] = snapMany([1 - ps.vsResh[k][m][hc], ps.vsResh[k][m][hc]], ev);
+    const [fF, fC] = snapMany([1 - ps.vsResh[k][m][hc], ps.vsResh[k][m][hc]], ev, psEps(ps));
     return {
       source: 'solver', kind: 'vsReshove', handClass: hc, note: 'Đối mặt 3bet all-in · preflop solver có ICM',
       options: [

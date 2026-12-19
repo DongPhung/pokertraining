@@ -1,5 +1,6 @@
 import { evaluate } from '../engine/evaluator';
 import { icm } from './icm';
+import { FieldIcm } from './fieldIcm';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS } from './combos';
 import { bendFreqs, boardScare, type BendProfile } from '../bot/profileBend';
 import { comboStrengths } from '../bot/strength';
@@ -75,6 +76,8 @@ export interface PFSpot {
   tableStacks: number[]; // every seat's chips behind right now (for ICM)
   seats: [number, number]; // table seats of OOP, IP
   payouts: number[]; // remaining payouts (prize-pool fractions)
+  /** multi-table tournament: stacks of every other alive player; `payouts` then covers table + field */
+  field?: number[];
   maxCombos?: number;
   mustKeep?: number[]; // combo indices that must stay in the ranges (the real hands)
   /** bet tree (default: full). A name ('compact' | 'full') or a custom tree. */
@@ -152,6 +155,7 @@ export class PostflopSolver {
   nodeCount = 0;
   private boards = new Map<string, BoardInfo>();
   private uMemo = new Map<string, [number, number]>();
+  private fieldIcm: FieldIcm | null = null;
   private t = 1;
   readonly tree: BetTree;
   /** building river subtrees under a turn root */
@@ -224,7 +228,11 @@ export class PostflopSolver {
       const bb = S.bb ?? 1;
       r = [(st[S.seats[0]] - S.stacks[0]) / bb, (st[S.seats[1]] - S.stacks[1]) / bb];
     } else {
-      const e = icm(st, S.payouts);
+      let e: number[];
+      if (S.field) {
+        if (!this.fieldIcm) this.fieldIcm = new FieldIcm(st.length, S.field, S.payouts);
+        e = this.fieldIcm.equity(st);
+      } else e = icm(st, S.payouts);
       r = [e[S.seats[0]], e[S.seats[1]]];
     }
     this.uMemo.set(key, r);

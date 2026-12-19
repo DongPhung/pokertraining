@@ -1,6 +1,7 @@
 import { EQ } from './equity';
 import { COMBOS, NUM_CLASSES, TOTAL_COMBOS } from './handclass';
 import { icm } from './icm';
+import { FieldIcm } from './fieldIcm';
 
 const N = NUM_CLASSES;
 
@@ -11,6 +12,8 @@ export interface PreflopSpot {
   bb: number;
   ante: number; // BB ante
   payouts: number[]; // remaining payouts (fractions of prize pool)
+  /** multi-table tournament: stacks of every other alive player (see PushFoldSpot.field) */
+  field?: number[];
 }
 
 /** Opener actions */
@@ -110,11 +113,12 @@ export class PreflopSolver {
     this.canShove = order.map((ks, k) => order.map((ms, m) => m > k && this.T[ms] > this.raiseTo[k] && !this.forcedIn[ms]));
     this.calledAllIn = order.map((ks, k) => order.map(ms => Math.min(this.T[ks], this.T[ms]) <= this.raiseTo[k]));
 
+    const fm = spot.field ? new FieldIcm(n, spot.field, spot.payouts) : null;
     const pot0 = this.blind.reduce((a, b) => a + b, 0) + this.anteOf.reduce((a, b) => a + b, 0);
     const outcome = (X: number[], w: number): Vec => {
       const st = S.map((s, i) => s - X[i] - this.anteOf[i]);
       st[w] += X.reduce((a, b) => a + b, 0) + this.anteOf.reduce((a, b) => a + b, 0);
-      return icm(st, spot.payouts);
+      return fm ? fm.equity(st) : icm(st, spot.payouts);
     };
     void pot0;
     const base = () => this.blind.slice();

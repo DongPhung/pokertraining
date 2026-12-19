@@ -1,6 +1,7 @@
 import { EQ } from './equity';
 import { COMBOS, NUM_CLASSES, TOTAL_COMBOS } from './handclass';
 import { icm } from './icm';
+import { FieldIcm } from './fieldIcm';
 
 const N = NUM_CLASSES;
 
@@ -11,6 +12,11 @@ export interface PushFoldSpot {
   bb: number;
   ante: number; // BB ante
   payouts: number[]; // payouts for the remaining places (index 0 = 1st)
+  /**
+   * Multi-table tournament: stacks of every other alive player (not at this table). Then `payouts` covers
+   * table + field and the $ model is the tournament-wide one (fieldIcm.ts). Absent: final table, icm().
+   */
+  field?: number[];
 }
 
 export interface PushFoldSolution {
@@ -63,7 +69,8 @@ export class PushFoldSolver {
     this.forcedIn = S.map((s, i) => this.post[i] >= s);
     const anteOf = (i: number) => (i === bbSeat ? bbAnte : 0);
 
-    const toICM = (st: number[]) => icm(st, spot.payouts);
+    const fm = spot.field ? new FieldIcm(n, spot.field, spot.payouts) : null;
+    const toICM = fm ? (st: number[]) => fm.equity(st) : (st: number[]) => icm(st, spot.payouts);
     // steal outcomes
     this.icmSteal = order.map(kSeat => {
       const st = S.map((s, i) => (i === kSeat ? s : s - this.post[i]));
@@ -272,7 +279,9 @@ export class PushFoldSolver {
 const cache = new Map<string, PushFoldSolver>();
 
 export function spotKey(s: PushFoldSpot): string {
-  return JSON.stringify([s.stacks, s.button, s.sb, s.bb, s.ante, s.payouts]);
+  const k: unknown[] = [s.stacks, s.button, s.sb, s.bb, s.ante, s.payouts];
+  if (s.field) k.push(s.field);
+  return JSON.stringify(k);
 }
 
 export function hasPushFold(spot: PushFoldSpot) { return cache.has(spotKey(spot)); }

@@ -18,6 +18,7 @@ import { evaluate } from '../engine/evaluator';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS, comboIndex } from '../gto/combos';
 import { classOf } from '../gto/handclass';
 import { icm } from '../gto/icm';
+import { canonField, fieldModel } from '../gto/fieldIcm';
 import type { Advice, AdviceOption, AdvisorCtx } from './advisor';
 import { flopRanges, toAction, FLOOR } from './rangeInfer';
 import { profilePostflop, type Profile } from './profiles';
@@ -216,18 +217,27 @@ const ownedChips = (h: Hand, i: number) => h.stacks[i] + h.total[i];
 
 /**
  * Bubble factor of `seat` vs `opp` for `risk` chips: $ lost when losing them / $ won when winning them
- * (1 = chip EV). Cash / winner-take-all: 1.
+ * (1 = chip EV). Cash / winner-take-all: 1. Multi-table (`ctx.field`): the tournament-wide model of
+ * fieldIcm.ts (≈ 1 far from the money).
  */
 export function bubbleFactor(h: Hand, seat: number, opp: number, risk: number, ctx: AdvisorCtx): number {
   if (ctx.cash || ctx.payouts.length < 2) return 1;
   const base = h.startStacks.map((_, i) => ownedChips(h, i));
   const r = Math.max(0, Math.min(risk, base[seat], base[opp]));
   if (r <= 0) return 1;
-  const pay = ctx.payouts.slice(0, h.n);
-  const now = icm(base, pay)[seat];
+  const field = ctx.field ? canonField(ctx.field) : [];
+  let eqOf: (st: number[]) => number;
+  if (field.length) {
+    const fm = fieldModel(h.n, field, ctx.payouts.slice(0, h.n + field.length));
+    eqOf = st => fm.equity(st)[seat];
+  } else {
+    const pay = ctx.payouts.slice(0, h.n);
+    eqOf = st => icm(st, pay)[seat];
+  }
+  const now = eqOf(base);
   const win = base.slice(); win[seat] += r; win[opp] -= r;
   const lose = base.slice(); lose[seat] -= r; lose[opp] += r;
-  const w = icm(win, pay)[seat] - now, l = now - icm(lose, pay)[seat];
+  const w = eqOf(win) - now, l = now - eqOf(lose);
   if (w <= 1e-12) return 3;
   return Math.max(1, Math.min(3, l / w));
 }
@@ -657,7 +667,8 @@ export class RangeTracker {
 
 function fingerprint(h: Hand, ctx: AdvisorCtx): string {
   // lite trackers model everyone as GTO, so every bot at the table shares one
-  const c = ctx.lite ? 'lite' : ctx.cash ? `c${ctx.cash.depth}:${ctx.cash.hero}:${ctx.cash.profiles.join(',')}` : `t${ctx.payouts.join(',')}`;
+  const c = ctx.lite ? 'lite' : ctx.cash ? `c${ctx.cash.depth}:${ctx.cash.hero}:${ctx.cash.profiles.join(',')}`
+    : `t${ctx.payouts.join(',')}${ctx.field?.length ? `|f${canonField(ctx.field).join(',')}` : ''}`;
   return `${h.n}|${h.button}|${h.sb}|${h.bb}|${h.ante}|${h.startStacks.join(',')}|${c}`;
 }
 
