@@ -26,6 +26,7 @@ import {
   storeFeedback, adviceFromStored, loadHistory, saveHand, loadStats, addToStats, clearAll, CATEGORIES,
   loadDrillConfig, saveDrillConfig, replayRecord, holeIndex, isCashCategory,
   loadCashSession, saveCashSession, loadCashConfig, saveCashConfig, loadSettings, saveSettings, type Settings, type CashConfig, type HandRecord, type StatsByCat, type StoredFeedback, type DrillConfig,
+  loadMttRecent, clearMttRecent, type MttHandRecord,
 } from '../trainer/records';
 
 type Mode = 'tour' | 'cash' | 'drill' | 'review' | 'pvp';
@@ -81,8 +82,12 @@ const S = {
   model: null as HandModel | null,
   rec: null as HandRecord | null,
   histList: loadHistory() as HandRecord[],
+  /** the 10 most recent MTT hero hands (separate from histList) */
+  mttList: loadMttRecent() as MttHandRecord[],
   allStats: loadStats() as StatsByCat,
   reviewId: null as number | null,
+  /** true when reviewId refers to an entry of mttList instead of histList */
+  reviewMtt: false,
   reviewStep: 0,
   reviewReveal: true,
   drillCfg: loadDrillConfig() as DrillConfig,
@@ -474,7 +479,7 @@ function enterCash() {
 }
 function enterDrill() { leavePlay(); newDrill(); }
 function enterPvp() { leavePlay(); S.mode = 'pvp'; S.modal = null; render(); }
-function enterReview() { leavePlay(); S.mode = 'review'; S.modal = null; S.histList = loadHistory(); render(); }
+function enterReview() { leavePlay(); S.mode = 'review'; S.modal = null; S.histList = loadHistory(); S.mttList = loadMttRecent(); S.reviewMtt = false; render(); }
 
 // ---------------- cash game ----------------
 function resolveProfiles(cfg: CashConfig): Profile[] {
@@ -768,7 +773,7 @@ function revealDrill(a: Action) {
 
 // ---------------- rendering ----------------
 function render() {
-  const reviewRec = S.mode === 'review' && S.reviewId !== null ? S.histList.find(r => r.id === S.reviewId) ?? null : null;
+  const reviewRec = S.mode === 'review' && S.reviewId !== null ? (S.reviewMtt ? S.mttList : S.histList).find(r => r.id === S.reviewId) ?? null : null;
   S.viewBB = reviewRec ? reviewRec.bb : null;
   const h = S.hand;
   let main = '', side = '';
@@ -1298,7 +1303,7 @@ function gradeDot(g: string) { return `<span class="g ${g}"></span>`; }
 function reviewMainHTML(rec: HandRecord | null): string {
   if (!rec) {
     const list = S.histList;
-    if (!list.length) return `<div class="panel"><h3>Lịch sử ván</h3><div class="empty">Chưa có ván nào. Chơi ở tab Giải đấu, mỗi ván xong sẽ được lưu ở đây (trên trình duyệt này).</div></div>`;
+    const histPanel = !list.length ? `<div class="panel"><h3>Lịch sử ván</h3><div class="empty">Chưa có ván nào. Chơi ở tab Giải đấu, mỗi ván xong sẽ được lưu ở đây (trên trình duyệt này).</div></div>` : (() => {
     const rows = list.map(r => {
       const pos = positionNamesFor(r)[r.heroSeat];
       const hole = [r.deck[holeIndex(r, r.heroSeat, 0)], r.deck[holeIndex(r, r.heroSeat, 1)]];
@@ -1312,6 +1317,20 @@ function reviewMainHTML(rec: HandRecord | null): string {
     }).join('');
     return `<div class="panel"><h3><span class="grow">Lịch sử ván (${list.length})</span><button class="chip-toggle" data-act="clear-data">Xoá dữ liệu</button></h3><div class="hlist">${rows}</div>
       <div class="note" style="margin-top:8px">Lưu tối đa 120 ván gần nhất. Chấm: ${gradeDot('good')} chuẩn ${gradeDot('mixed')} chấp nhận ${gradeDot('small')} sai nhẹ ${gradeDot('big')} sai nặng ${gradeDot('info')} ước lượng.</div></div>`;
+    })();
+    const mtt = S.mttList;
+    const mttRows = mtt.map(r => {
+      const pos = positionNamesFor(r)[r.heroSeat];
+      const hole = [r.deck[holeIndex(r, r.heroSeat, 0)], r.deck[holeIndex(r, r.heroSeat, 1)]];
+      const net = r.heroNet;
+      return `<button class="hrow" data-act="review-open-mtt" data-id="${r.id}">
+        <span class="hn">L${r.mtt.level}<small>${r.sb}/${r.bb}${r.ante ? '+' + r.ante : ''}</small></span><span class="hp">${pos}</span><span class="hc">${handCardsText(hole)}</span>
+        <span class="hnet ${net > 0 ? 'pos' : net < 0 ? 'neg' : ''}">${net > 0 ? '+' : ''}${fmtChips(net, r.bb, 'chips')}</span>
+        <span class="hd"><small>Bàn ${r.mtt.table + 1} · #${r.mtt.rank}/${r.mtt.alive}</small></span></button>`;
+    }).join('');
+    const mttPanel = `<div class="panel"><h3><span class="grow">Giải 100 người — 10 ván gần nhất</span>${mtt.length ? '<button class="chip-toggle" data-act="clear-mtt">Xoá</button>' : ''}</h3>
+      ${mtt.length ? `<div class="hlist">${mttRows}</div>` : '<div class="empty">Chưa có ván nào.</div>'}</div>`;
+    return histPanel + mttPanel;
   }
   const N = rec.actions.length;
   const step = Math.max(0, Math.min(N, S.reviewStep));
@@ -1456,10 +1475,14 @@ app.addEventListener('click', e => {
     case 'cash-new': leavePlay(); S.cashSetup = true; S.mode = 'cash'; render(); break;
     case 'cash-sim': runCashSim(); break;
     case 'modal-review': S.modal = null; enterReview(); break;
-    case 'review-open': S.reviewId = Number(el.dataset.id); S.reviewStep = 0; render(); break;
-    case 'review-jump': S.reviewId = Number(el.dataset.id); S.reviewStep = Number(el.dataset.step); render(); break;
+    case 'review-open': S.reviewId = Number(el.dataset.id); S.reviewMtt = false; S.reviewStep = 0; render(); break;
+    case 'review-jump': S.reviewId = Number(el.dataset.id); S.reviewMtt = false; S.reviewStep = Number(el.dataset.step); render(); break;
+    case 'review-open-mtt': S.reviewId = Number(el.dataset.id); S.reviewMtt = true; S.reviewStep = 0; render(); break;
+    case 'clear-mtt':
+      if (window.confirm('Xoá 10 ván giải 100 người đã lưu? Không thể hoàn tác.')) { clearMttRecent(); S.mttList = []; render(); }
+      break;
     case 'review-step': S.reviewStep = Number(el.dataset.step); render(); break;
-    case 'review-back': S.reviewId = null; render(); break;
+    case 'review-back': S.reviewId = null; S.reviewMtt = false; render(); break;
     case 'review-first': S.reviewStep = 0; render(); break;
     case 'review-prev': S.reviewStep = Math.max(0, S.reviewStep - 1); render(); break;
     case 'review-next': S.reviewStep++; render(); break;

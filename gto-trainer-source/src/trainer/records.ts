@@ -188,6 +188,40 @@ export function clearAll() {
   try { localStorage.removeItem(KEY_HIST); localStorage.removeItem(KEY_STATS); } catch { /* ignore */ }
 }
 
+// ---------------- MTT recent hands (hero only, separate from history/stats) ----------------
+const KEY_MTT_RECENT = 'gtoft.v1.mtt.recent';
+const MTT_RECENT_MAX = 10;
+
+/** Table/tournament context of a hero hand played in the 100-player MTT. */
+export interface MttHandContext {
+  level: number; sb: number; bb: number; ante: number;
+  table: number; seat: number;
+  alive: number; rank: number; avgStack: number;
+  inMoney: boolean; handForHand: boolean;
+  ts: number;
+}
+/** A stored MTT hand: a normal HandRecord (so replay/review code works unchanged) plus MTT context. */
+export interface MttHandRecord extends HandRecord { mtt: MttHandContext }
+
+/** The last 10 hero hands from MTT play, newest first. Not added to history or stats. */
+export function loadMttRecent(): MttHandRecord[] {
+  const v = load<unknown>(KEY_MTT_RECENT, []);
+  if (!Array.isArray(v)) return [];
+  return v.filter((r): r is MttHandRecord =>
+    !!r && typeof r === 'object' && typeof (r as MttHandRecord).id === 'number'
+    && Array.isArray((r as MttHandRecord).actions) && typeof (r as MttHandRecord).mtt === 'object' && (r as MttHandRecord).mtt !== null);
+}
+/** Put a hand at the front of the ring, dropping any older entry with the same id and anything past 10. */
+export function pushMttRecent(rec: MttHandRecord): void {
+  const list = loadMttRecent().filter(r => r.id !== rec.id);
+  list.unshift(rec);
+  if (list.length > MTT_RECENT_MAX) list.length = MTT_RECENT_MAX;
+  save(KEY_MTT_RECENT, list);
+}
+export function clearMttRecent(): void {
+  try { localStorage.removeItem(KEY_MTT_RECENT); } catch { /* ignore */ }
+}
+
 export interface DrillConfig { kinds: string[]; players: number; position: string; minBB: number; maxBB: number; cashDepth: number }
 export const DEFAULT_DRILL: DrillConfig = { kinds: ['pf-open', 'pf-call', 'pre-open', 'pre-vsraise'], players: 0, position: '', minBB: 3, maxBB: 50, cashDepth: 100 };
 
