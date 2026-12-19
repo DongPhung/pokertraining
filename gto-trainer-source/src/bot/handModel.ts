@@ -7,6 +7,7 @@ import type { PFNode } from '../gto/pfShared';
 import { pfSolve, pfQuery, pfFree, pfReach, pfExploit, deviceSpeed, knownDeviceSpeed } from '../gto/solverClient';
 import type { ExploitInfo, SolverLock } from '../gto/postflopSolver';
 import type { Profile } from './profiles';
+import { canonField } from '../gto/fieldIcm';
 import { classifyFlopSpot } from '../gto/flopSpots';
 import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type BookAct } from '../gto/flopBook';
 import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
@@ -485,6 +486,12 @@ export class HandModel {
     return distA < distB ? [a, b] : [b, a];
   }
 
+  /** multi-table tournament: the field and the tournament's remaining payouts (overrides the table slice) */
+  private fieldPart(): Partial<Pick<PFSpot, 'field' | 'payouts'>> {
+    const f = this.ctx.field ? canonField(this.ctx.field) : [];
+    return f.length ? { field: f, payouts: this.ctx.payouts.slice(0, this.h.n + f.length) } : {};
+  }
+
   private baseSpot(oop: number, ip: number): Omit<PFSpot, 'board' | 'ranges'> {
     const h = this.h;
     return {
@@ -493,6 +500,7 @@ export class HandModel {
       tableStacks: h.stacks.slice(),
       seats: [oop, ip],
       payouts: this.ctx.payouts.slice(0, h.n),
+      ...this.fieldPart(),
       chipEV: !!this.ctx.cash, bb: h.bb,
       mustKeep: [comboIndex(h.hole[oop][0], h.hole[oop][1]), comboIndex(h.hole[ip][0], h.hole[ip][1])],
     };

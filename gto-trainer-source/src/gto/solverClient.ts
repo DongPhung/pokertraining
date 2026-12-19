@@ -30,9 +30,13 @@ function getWorker(): Worker | null {
   return worker;
 }
 
-/** Make sure the solvers this hand may need are solved (in a background worker when possible). */
-export async function prepareHand(h: Hand, payouts: number[]): Promise<void> {
-  const need = neededSolves(h, payouts);
+/**
+ * Make sure the solvers this hand may need are solved (in a background worker when possible).
+ * Multi-table tournament: pass the same `field` (and tournament-wide remaining `payouts`) as AdvisorCtx;
+ * the spot sent to the worker carries it.
+ */
+export async function prepareHand(h: Hand, payouts: number[], field?: readonly number[]): Promise<void> {
+  const need = neededSolves(h, payouts, field);
   const pushfold = need.pushfold && !hasPushFold(need.spot);
   const preflop = need.preflop && !hasPreflop(need.spot);
   if (!pushfold && !preflop) return;

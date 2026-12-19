@@ -14,6 +14,7 @@
  */
 import type { Hand } from '../engine/game';
 import { STRENGTH_PCT } from '../gto/equity';
+import { moneyProximity } from '../gto/fieldIcm';
 import type { Advice, AdviceOption } from './advisor';
 import type { ExpertView } from './profileBend';
 import { classAtPct } from './tourProfiles';
@@ -140,9 +141,11 @@ export function expertObserve(st: ExpertState, h: Hand, me: number, keys: readon
 
 /**
  * What the expert sees at its current decision: opponents still in the pot (the last aggressor counts triple),
- * stack-to-pot ratio, position and ICM (`payouts` with more than one prize = tournament).
+ * stack-to-pot ratio, position and ICM (`payouts` with more than one prize = tournament). Multi-table
+ * tournament: `field` = stacks of the alive players at other tables and `payouts` the tournament's remaining
+ * ones; the pressure then fades to 0 far from the money (moneyProximity).
  */
-export function expertView(st: ExpertState, h: Hand, me: number, keys: readonly string[], payouts?: readonly number[]): ExpertView {
+export function expertView(st: ExpertState, h: Hand, me: number, keys: readonly string[], payouts?: readonly number[], field?: readonly number[]): ExpertView {
   const live: number[] = [];
   for (let s = 0; s < h.n; s++) if (s !== me && !h.folded[s]) live.push(s);
   const lastAggr = [...h.log].reverse().find(a => a.seat !== me && (a.type === 'bet' || a.type === 'raise'))?.seat;
@@ -160,7 +163,8 @@ export function expertView(st: ExpertState, h: Hand, me: number, keys: readonly 
   if (payouts && payouts.length > 1 && live.length) {
     const paid = payouts.filter(p => p > 0);
     const steep = paid.length > 1 ? 1 - paid[paid.length - 1] / paid[0] : 0;
-    const pressure = steep * (h.n >= 3 ? 0.8 : 0.4);
+    const prox = field ? moneyProximity(h.n + field.filter(x => x > 0).length, payouts) : 1;
+    const pressure = steep * (h.n >= 3 ? 0.8 : 0.4) * prox;
     const mine = h.stacks[me] + h.streetBet[me];
     const big = Math.max(...live.map(s => h.stacks[s] + h.streetBet[s]));
     const ratio = mine / Math.max(1, big);
