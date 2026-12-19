@@ -28,6 +28,23 @@ export function preflopRanges(h: Hand, ctx: AdvisorCtx): Map<number, Float64Arra
   if (h.street < 1) return null;
   const active = h.folded.map((f, i) => (f ? -1 : i)).filter(i => i >= 0);
   if (active.length !== 2) return null;
+  return replayPreflop(h, ctx, active);
+}
+
+/**
+ * Preflop ranges (1326 combo weights, flop cards removed) of every player who saw the flop,
+ * however many (used to track multiway pots). Null before the flop.
+ */
+export function flopRanges(h: Hand, ctx: AdvisorCtx): Map<number, Float64Array> | null {
+  if (h.street < 1) return null;
+  const foldedPre = new Set(h.log.filter(e => e.street === 0 && e.type === 'fold').map(e => e.seat));
+  const active: number[] = [];
+  for (let i = 0; i < h.n; i++) if (!foldedPre.has(i)) active.push(i);
+  if (active.length < 2) return null;
+  return replayPreflop(h, ctx, active);
+}
+
+function replayPreflop(h: Hand, ctx: AdvisorCtx, active: number[]): Map<number, Float64Array> {
   const cls = new Map<number, Float64Array>(active.map(s => [s, new Float64Array(NUM_CLASSES).fill(1)]));
   const r = new Hand({ stacks: h.startStacks, button: h.button, sb: h.sb, bb: h.bb, ante: h.ante, deck: h.deckOrder });
   for (const e of h.log) {
