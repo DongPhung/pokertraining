@@ -104,13 +104,16 @@ describe('MTT session (hero side of the 100-player tournament)', () => {
   }, 60000);
 
   it('remaining payouts shrink with the field (small tournament)', () => {
-    const rng = makeRng(5);
-    const s = MttSession.create({ rng, config: { entries: 24 } });
+    // the hero must survive below 15 left for the check to bite: try seeds until one does
     const seen = new Set<number>();
-    drive(s, rng, cur => {
-      expect(cur.payouts).toEqual(MTT_PAYOUTS.slice(0, cur.ctx.alive));
-      seen.add(cur.payouts.length);
-    });
+    for (let seed = 5; seed < 40 && ![...seen].some(n => n < 15); seed++) {
+      const rng = makeRng(seed);
+      const s = MttSession.create({ rng, config: { entries: 24 } });
+      drive(s, rng, cur => {
+        expect(cur.payouts).toEqual(MTT_PAYOUTS.slice(0, cur.ctx.alive));
+        seen.add(cur.payouts.length);
+      });
+    }
     expect([...seen].some(n => n < 15)).toBe(true);
   }, 30000);
 

@@ -415,9 +415,13 @@ export class MttRunner {
       const live = new Set(m.tables.map(t => t.id));
       for (const id of this.clocks.keys()) if (!live.has(id)) this.clocks.delete(id);
       let best: { id: number; c: TableClock } | null = null;
+      // hand-for-hand: once the hero's table has played the round, the other tables finish theirs within ~3 s
+      // (as if every table had dealt together) instead of keeping their own pace
+      const heroWaits = m.h4h && !this.heroAuto && !this.heroOut && m.hero.table !== null && m.isWaiting(m.hero.table);
       for (const t of m.tables) {
         if (this.isHeroTable(t.id)) continue;
         const c = this.clockOf(t.id, now);
+        if (heroWaits && !c.waiting && c.next > now + 3000 && m.canStartHand(t.id)) c.next = now + 500 + this.rng() * 2500;
         if (c.waiting) {
           // a table that had to wait (hand-for-hand round, pending redraw) restarts promptly once it may play
           if (!m.canStartHand(t.id)) continue;

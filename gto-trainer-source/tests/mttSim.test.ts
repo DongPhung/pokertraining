@@ -152,6 +152,27 @@ describe('MTT simulated tables', () => {
     expect(found).toBe(true);
   }, 120000);
 
+  it('hand-for-hand: once the hero table has played the round, the other tables finish it within ~3 s', () => {
+    let checked = 0;
+    for (let seed = 1; seed < 120 && checked < 3; seed++) {
+      const a = new MttRunner({ rng: makeRng(7000 + seed), heroAuto: true });
+      const m = a.mtt;
+      while (!m.isOver() && !m.h4h) a.fastForwardStep(1);
+      if (m.isOver() || m.hero.place !== null || m.hero.table === null) continue;
+      const heroT = m.hero.table;
+      if (!m.canStartHand(heroT)) continue;
+      const r = new MttRunner({ mtt: m, profiles: a.profiles, rng: makeRng(11) });
+      const round0 = m.h4hRound;
+      r.playTable(heroT); // the hero's hand of this round, played first
+      if (!m.h4h || m.h4hRound !== round0) continue; // round already over (e.g. the other tables had played)
+      expect(m.isWaiting(heroT)).toBe(true);
+      r.tick(3500);
+      expect(m.h4hRound > round0 || !m.h4h).toBe(true);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(0);
+  }, 120000);
+
   it('after the hero busts, every table (the hero\'s old one too) is simulated and the rest runs to the end', () => {
     const a = new MttRunner({ rng: makeRng(41), heroAuto: true });
     const m = a.mtt;
