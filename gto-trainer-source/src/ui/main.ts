@@ -149,7 +149,8 @@ function resetExperts(mode: 'cash' | 'tour') { for (const k of Object.keys(S.exp
  * and solves model every player as GTO (bots still bend their own actions through ctxNow()).
  */
 function modelCtx(): AdvisorCtx {
-  const c = ctxNow();
+  // expert bots' gear and reads are private too: the model sees them as their neutral (GTO-like) selves
+  const c = { ...ctxNow(), expert: undefined };
   return c.profiles ? { ...c, profiles: undefined, hero: undefined } : c;
 }
 const unitOf = (a: { unit?: string } | null | undefined) => (a?.unit === 'bb' ? 'bb' : '$');

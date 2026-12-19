@@ -11,7 +11,7 @@ import { topRange } from '../src/gto/equity';
 import { Hand } from '../src/engine/game';
 import type { Profile } from '../src/bot/profiles';
 
-const PROFILES: BendProfile[] = ['gto', 'nit', 'station', 'maniac'];
+const PROFILES: BendProfile[] = ['gto', 'nit', 'station', 'maniac', 'expert'];
 const BOTS: BendProfile[] = ['nit', 'station', 'maniac'];
 const FACING: BendKind[] = ['fold', 'call', 'raise', 'allin'];
 const FACING_SZ = [0, 0, 2500, 9000];
