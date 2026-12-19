@@ -142,7 +142,7 @@ export function botAction(h: Hand, seat: number, profile: Profile, randInt: (n: 
     }
   }
   const view = redactedHand(h, seat, randInt);
-  const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(h.n, seat), hero: -1 } };
+  const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(h.n, seat), hero: -1 }, lite: true };
   let adv = advise(view, seat, ctx);
   if (h.street > 0 && (profile !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, view, seat), profile, () => botHandQuick(view, seat, rng, null, 150)); // few trials: the room server has a small CPU budget
   return sampleAction(adv, rng).action;
