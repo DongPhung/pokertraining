@@ -11,6 +11,7 @@ import { classifyFlopSpot } from '../gto/flopSpots';
 import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type BookAct } from '../gto/flopBook';
 import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
 import { profilePostflop } from './profiles';
+import { seatProfile } from './tourProfiles';
 import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
 import { preflopRanges, probOf, FLOOR } from './rangeInfer';
 import { matchOption } from '../trainer/trainer';
@@ -354,9 +355,9 @@ export class HandModel {
 
   /** The policy a combo of `seat` follows as the model believes (profile applied for bots). */
   private bend(seat: number, adv: Advice | undefined): Advice | undefined {
-    const cash = this.ctx.cash;
-    if (!adv || !cash || seat === cash.hero) return adv;
-    return profilePostflop(adv, cash.profiles[seat] ?? 'gto');
+    const p = seatProfile(this.ctx, seat);
+    if (!adv || p === 'gto') return adv;
+    return profilePostflop(adv, p);
   }
 
   // ---------------- solves ----------------
