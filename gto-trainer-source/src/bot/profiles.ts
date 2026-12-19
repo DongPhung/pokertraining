@@ -1,6 +1,6 @@
 import { STRENGTH_PCT } from '../gto/equity';
 import type { Advice, AdviceOption } from './advisor';
-import { bendFreqs } from './profileBend';
+import { bendFreqs, type BendHand } from './profileBend';
 
 export type Profile = 'gto' | 'nit' | 'station' | 'maniac';
 
@@ -60,10 +60,22 @@ export function profileCall5(p: Profile, gto: Float64Array): Float64Array {
   return Float64Array.from({ length: N }, (_, h) => top(h, t));
 }
 
-/** Postflop: bend an advice's frequencies toward a profile's tendencies (used for bots). */
-export function profilePostflop(adv: Advice, p: Profile): Advice {
-  if (p === 'gto') return adv;
-  const f = bendFreqs(p, adv.options.map(o => o.key), adv.options.map(o => o.action.to ?? 0), adv.options.map(o => o.freq));
+/**
+ * Postflop: bend an advice's frequencies toward a profile's tendencies (used for bots).
+ * `hand`: the combo's strength vs the opponent's range and the street (see src/bot/botHand.ts), or a thunk
+ * computing it (only called when needed: GTO bots only need it on the river, for the value guard).
+ */
+export function profilePostflop(adv: Advice, p: Profile, hand?: BendHand | (() => BendHand | null) | null): Advice {
+  if (!adv.options.length) return adv;
+  let hd: BendHand | null | undefined = typeof hand === 'function' ? undefined : hand;
+  const get = () => (hd === undefined ? (hd = typeof hand === 'function' ? hand() : hand ?? null) : hd);
+  if (p === 'gto') {
+    // GTO bots follow the solver; only the river value guard applies (no check-back / call with the nuts)
+    const h = get();
+    if (!h || h.street !== 3) return adv;
+  }
+  const h = get();
+  const f = bendFreqs(p, adv.options.map(o => o.key), adv.options.map(o => o.action.to ?? 0), adv.options.map(o => o.freq), h ?? undefined);
   const opts: AdviceOption[] = adv.options.map((o, i) => ({ ...o, freq: f[i] }));
   return { ...adv, options: opts };
 }

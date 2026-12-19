@@ -2,6 +2,7 @@ import { evaluate } from '../engine/evaluator';
 import { icm } from './icm';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS } from './combos';
 import { bendFreqs, type BendProfile } from '../bot/profileBend';
+import { comboStrengths } from '../bot/strength';
 
 /**
  * Heads-up flop/turn/river solver (Discounted CFR, vectorized over hand combos) with ICM utilities.
@@ -734,12 +735,28 @@ export class PostflopSolver {
     s = this.strategy(node, true);
     const kinds = node.acts.map(a => a.kind), sizes = node.acts.map(a => a.chips);
     const n = this.pl[node.p].n, nA = node.acts.length, f = new Array<number>(nA);
+    const str = this.strengths(node.p, node.board);
+    const street = (node.board.length - 2) as 1 | 2 | 3;
     for (let i = 0; i < n; i++) {
       for (let a = 0; a < nA; a++) f[a] = s[a][i];
-      const b = bendFreqs(L.profile, kinds, sizes, f);
+      const b = bendFreqs(L.profile, kinds, sizes, f, { s: str[i], street });
       for (let a = 0; a < nA; a++) s[a][i] = b[a];
     }
     this.lockMemo.set(node, s);
+    return s;
+  }
+
+  /** Strength (0..1) of each combo of player p vs the opponent's range at the root, per board (memoized). */
+  private strengthMemo = new Map<string, Float64Array>();
+  private strengths(p: 0 | 1, board: number[]): Float64Array {
+    const key = `${p}|${board.join(',')}`;
+    let s = this.strengthMemo.get(key);
+    if (s) return s;
+    const me = this.pl[p], op = this.pl[1 - p];
+    const opp = new Float64Array(NUM_COMBOS);
+    for (let i = 0; i < op.n; i++) opp[op.idx[i]] = op.w[i];
+    s = comboStrengths(board, me.idx, opp, 40);
+    this.strengthMemo.set(key, s);
     return s;
   }
 

@@ -1,6 +1,7 @@
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet } from '../engine/cash';
 import { advise, sampleAction, type AdvisorCtx } from '../bot/advisor';
 import { profilePostflop, type Profile } from '../bot/profiles';
+import { botHandAt, botHandQuick, completeOptions } from '../bot/botHand';
 import { HandModel } from '../bot/handModel';
 
 export interface SimResult {
@@ -25,7 +26,7 @@ export function simulateCash(profiles: Profile[], hands: number, depthBB = 100, 
     while (!h.finished) {
       const seat = h.toAct;
       let adv = advise(h, seat, ctx);
-      if (h.street > 0) adv = profilePostflop(adv, profiles[seat]);
+      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat), profiles[seat], () => botHandQuick(h, seat, rng));
       h.act(sampleAction(adv, rng).action);
     }
     for (let i = 0; i < profiles.length; i++) evNet[i] += allInAdjustedNet(h, i, rng, 300);
@@ -59,7 +60,7 @@ export async function simulateCashSolver(profiles: Profile[], hands: number, dep
       if (m.needsPrepare()) { await m.prepare(); solves++; }
       const seat = h.toAct;
       let adv = (await m.advise(seat)) ?? advise(h, seat, ctx);
-      if (h.street > 0) adv = profilePostflop(adv, profiles[seat]);
+      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat), profiles[seat], await botHandAt(h, seat, rng, m));
       const a = sampleAction(adv, rng).action;
       await m.observe(seat, a);
       h.act(a);

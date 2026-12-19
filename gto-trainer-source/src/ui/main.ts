@@ -11,6 +11,7 @@ import { prepareHand, deviceSpeed, knownDeviceSpeed, resetDeviceSpeed } from '..
 import { HandModel, setTreeMode, setFlopMode, FULL_TREE_MAX_BENCH_MS, type TreeMode, type FlopMode } from '../bot/handModel';
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats } from '../engine/cash';
 import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
+import { botHandAt, completeOptions } from '../bot/botHand';
 import { simulateCash } from '../sim/cashSim';
 import type { AdvisorCtx } from '../bot/advisor';
 import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
@@ -220,7 +221,11 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
   }
   if (!a) a = advise(h, seat, ctxNow());
   // cash bots bend postflop play toward their profile
-  if (S.mode === 'cash' && S.cash && seat !== S.heroSeat && h.street > 0) a = profilePostflop(a, S.cash.table.seats[seat].profile as Profile);
+  if (isPlay() && seat !== S.heroSeat && h.street > 0) {
+    const prof: Profile = S.mode === 'cash' && S.cash ? S.cash.table.seats[seat].profile as Profile : 'gto';
+    // GTO bots: only the river value guard (no fold / check-back / flat with the top of the range)
+    if (prof !== 'gto' || h.street === 3) a = profilePostflop(completeOptions(a, h, seat), prof, await botHandAt(h, seat, rng, m));
+  }
   // hero postflop in cash: rule-based exploit note against the non-GTO opponents still in the pot
   if (S.mode === 'cash' && S.cash && seat === S.heroSeat && h.street > 0 && !a.exploit) {
     const opp = S.cash.table.seats.map((x, i) => ({ x, i })).filter(o => o.i !== seat && !h.folded[o.i] && o.x.profile !== 'gto');

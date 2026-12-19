@@ -11,6 +11,8 @@ import { classifyFlopSpot } from '../gto/flopSpots';
 import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type BookAct } from '../gto/flopBook';
 import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
 import { profilePostflop } from './profiles';
+import { comboStrengths } from './strength';
+import type { BendHand } from './profileBend';
 import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
 import { preflopRanges, probOf, FLOOR } from './rangeInfer';
 import { matchOption } from '../trainer/trainer';
@@ -353,10 +355,46 @@ export class HandModel {
   }
 
   /** The policy a combo of `seat` follows as the model believes (profile applied for bots). */
-  private bend(seat: number, adv: Advice | undefined): Advice | undefined {
+  private bend(seat: number, adv: Advice | undefined, hand?: () => BendHand | null): Advice | undefined {
     const cash = this.ctx.cash;
     if (!adv || !cash || seat === cash.hero) return adv;
-    return profilePostflop(adv, cash.profiles[seat] ?? 'gto');
+    return profilePostflop(adv, cash.profiles[seat] ?? 'gto', hand);
+  }
+
+  /** Strength of every combo of `seat`'s range vs the opponent's range on the current board (flop range tracking). */
+  private rangeStrengths(seat: number): Map<number, number> {
+    const opp = this.hu![0] === seat ? this.hu![1] : this.hu![0];
+    const w = this.ranges.get(seat)!, oppR = this.ranges.get(opp)!;
+    const mine: number[] = [];
+    for (let k = 0; k < NUM_COMBOS; k++) if (w[k] > 0) mine.push(k);
+    const s = comboStrengths(this.h.board, mine, oppR, 40);
+    return new Map(mine.map((k, i) => [k, s[i]]));
+  }
+
+  /**
+   * The bot's own hand at the current decision for profile bending: strength of its real combo vs the
+   * opponent's range (the solve's reach on the turn/river, the tracked range on the flop). Null outside a
+   * heads-up pot the model follows.
+   */
+  async botHand(seat: number): Promise<BendHand | null> {
+    const h = this.h;
+    if (h.street < 1) return null;
+    this.initRanges();
+    if (!this.hu || !this.hu.includes(seat)) return null;
+    const opp = this.hu[0] === seat ? this.hu[1] : this.hu[0];
+    let oppR: ArrayLike<number> | undefined = this.ranges.get(opp);
+    if (h.street >= 2 && this.solve && this.solve.valid) {
+      if (this.solving) await this.solving;
+      this.syncRiver();
+      const r = await pfReach(this.solve.sid, this.solve.path, null);
+      if (r) oppR = r[opp === this.solve.oop ? 0 : 1];
+    }
+    if (!oppR) return null;
+    let mass = 0;
+    for (let k = 0; k < oppR.length; k++) mass += oppR[k];
+    if (!(mass > 1e-9)) return null;
+    const combo = comboIndex(h.hole[seat][0], h.hole[seat][1]);
+    return { s: comboStrengths(h.board, [combo], oppR)[0], street: h.street as 1 | 2 | 3 };
   }
 
   // ---------------- solves ----------------
@@ -495,9 +533,14 @@ export class HandModel {
       const pol = await this.flopPolicies(seat);
       const key = matchOption(h, a);
       const w = this.ranges.get(seat)!;
+      let str: Map<number, number> | null = null;
+      const handOf = (k: number) => () => {
+        if (!str) str = this.rangeStrengths(seat);
+        return { s: str.get(k) ?? 0.5, street: 1 as const };
+      };
       for (let k = 0; k < NUM_COMBOS; k++) {
         if (!(w[k] > 0)) continue;
-        const adv = this.bend(seat, pol.get(k));
+        const adv = this.bend(seat, pol.get(k), handOf(k));
         if (!adv) { w[k] = 0; continue; }
         w[k] *= Math.max(FLOOR, probOf(adv, key));
       }
