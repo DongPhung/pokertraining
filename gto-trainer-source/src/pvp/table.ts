@@ -12,6 +12,7 @@ import { Hand, type Action, type Legal, type Street } from '../engine/game';
 import { type HudStats, emptyHud, updateHud } from '../engine/cash';
 import type { Profile } from '../bot/profiles';
 import { BOT_NAMES, BOT_PROFILES, botAction, seededRandInt } from './bots';
+import { expertObserve, reviveExpertState, type ExpertState } from '../bot/expert';
 
 export const PVP_SEATS = 8;
 export const PVP_SB = 50;
@@ -57,7 +58,7 @@ export interface PvpPlayer {
   handsPlayed: number;
   hud: HudStats;
   /** server-side bot (added by the host); the profile is never shown to clients */
-  bot?: { profile: Profile };
+  bot?: { profile: Profile; /** expert bots: gear + reads on the players (plain JSON, saved with the room) */ expert?: ExpertState };
   /** bot giving its seat to a waiting player once the current hand ends */
   yielding?: boolean;
 }
@@ -246,6 +247,8 @@ export class PvpTable {
 
   private now: number;
   private randInt: (n: number) => number;
+  /** uniform [0, 1) from randInt (expert bots' gear clock) */
+  private rng01 = () => this.randInt(0x40000000) / 0x40000000;
   readonly timing: PvpTiming;
   private summaries = new Map<string, HandSummary[]>();
   private handIds: string[] = []; // player id per hand index (kept even if they leave)
@@ -720,7 +723,8 @@ export class PvpTable {
     this.botActAt = null;
     if (!p?.bot || p.id !== this.handIds[i]) { this.settle(false); return; }
     let a: Action;
-    try { a = botAction(h, i, p.bot.profile, seededRandInt(this.randInt(0x100000000))); }
+    const ex = p.bot.profile === 'expert' ? { state: (p.bot.expert = reviveExpertState(p.bot.expert, this.rng01)), keys: this.handIds } : null;
+    try { a = botAction(h, i, p.bot.profile, seededRandInt(this.randInt(0x100000000)), ex); }
     catch { a = { type: 'fold' }; }
     try { h.act(a); } catch { h.act({ type: 'fold' }); }
     this.settle(true);
@@ -786,6 +790,13 @@ export class PvpTable {
     // write stacks back; players who left mid-hand forfeit what they had
     const huds: HudStats[] = this.handSeats.map(() => emptyHud());
     updateHud(h, huds);
+    // expert bots learn from the hand (actions and the cards shown only)
+    this.handSeats.forEach((seat, i) => {
+      const p = this.seats[seat];
+      if (p && p.id === this.handIds[i] && p.bot?.profile === 'expert') {
+        try { p.bot.expert = reviveExpertState(p.bot.expert, this.rng01); expertObserve(p.bot.expert, h, i, this.handIds, this.rng01); } catch { /* never block the table */ }
+      }
+    });
     this.handSeats.forEach((seat, i) => {
       const p = this.seats[seat];
       if (!p || p.id !== this.handIds[i]) { this.forfeited += h.stacks[i]; return; }

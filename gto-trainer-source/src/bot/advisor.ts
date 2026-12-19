@@ -9,6 +9,7 @@ import type { Profile } from './profiles';
 import { seatProfile, tourPreflop } from './tourProfiles';
 import { expertPreflop } from './expert';
 import type { ExpertView } from './profileBend';
+import { multiwayAdvice } from './multiway';
 
 export const PUSHFOLD_MAX_BB = 15;
 export const PREFLOP_MAX_BB = 50;
@@ -88,6 +89,8 @@ export interface AdvisorCtx {
   hero?: number;
   /** expert bots: what the bot in `seat` knows at its current decision (from its per-seat state; see expert.ts) */
   expert?: (h: Hand, seat: number) => ExpertView | null;
+  /** cheaper postflop range tracking (fewer combos / runouts, one shared tracker): server-side bots */
+  lite?: boolean;
 }
 
 export const COLORS = { raise: '#e6b450', allin: '#ef6461', call: '#4fd1a5' };
@@ -444,11 +447,14 @@ export function postflopEquity(h: Hand, seat: number, rng: () => number, trials 
 }
 
 function postflopHeuristic(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advice {
+  // tracked-range policy (any number of players); the old equity rule only if it cannot run
+  const mw = multiwayAdvice(h, seat, ctx);
+  if (mw) return mw;
   const eq = postflopEquity(h, seat, ctx.rng);
   return postflopPolicy(h, seat, hc, eq, `Ước lượng: equity ~${(eq * 100).toFixed(0)}% (Monte Carlo vs range theo hành động preflop)`);
 }
 
-/** Equity-driven postflop policy (used by bots and as the model of every player for range tracking). */
+/** Legacy equity-driven postflop policy (fallback only; the bots use multiway.ts). */
 export function postflopPolicy(h: Hand, seat: number, hc: number, eq: number, note: string): Advice {
   const L = h.legal();
   const pot = h.pot; // includes current street bets

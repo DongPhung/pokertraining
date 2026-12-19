@@ -13,6 +13,7 @@ import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats 
 import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
 import { botHandAt, completeOptions } from '../bot/botHand';
 import { pickTourProfiles, revealLine, seatProfile } from '../bot/tourProfiles';
+import { expertObserve, expertView, newExpertState, reviveExpertState, type ExpertState } from '../bot/expert';
 import { simulateCash } from '../sim/cashSim';
 import type { AdvisorCtx } from '../bot/advisor';
 import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
@@ -43,6 +44,8 @@ const S = {
   t: null as Tournament | null,
   /** tournament bot types by player id (hidden until the tournament ends) */
   tourProfiles: [] as Profile[],
+  /** expert bots' states (gear, reads on every opponent) by `${mode}:${name}` */
+  experts: {} as Record<string, ExpertState>,
   hand: null as Hand | null,
   names: [] as string[], // by hand seat
   slots: [] as number[], // slot per hand seat
@@ -115,12 +118,39 @@ const isCashDrill = () => S.mode === 'drill' && S.drillKind.startsWith('cash');
 /** Advisor context for the current mode (cash adds the solver depth and each seat's profile). */
 function ctxNow(): AdvisorCtx {
   if (S.mode === 'cash' && S.cash) {
-    return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat, exploit: S.set.exploit !== 'off' } };
+    return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat, exploit: S.set.exploit !== 'off' }, expert: expertHook };
   }
   if (isCashDrill()) return { payouts: [1], rng, cash: { depth: S.drillCfg.cashDepth, profiles: S.names.map(() => 'gto' as Profile), hero: S.heroSeat } };
   // tournament: bots play their (hidden) types; the hero's trainer stays GTO
-  if (S.mode === 'tour' && S.t) return { payouts: payoutsNow(), rng, profiles: S.t.seatMap.map(i => S.tourProfiles[i] ?? 'gto'), hero: S.heroSeat };
+  if (S.mode === 'tour' && S.t) return { payouts: payoutsNow(), rng, profiles: S.t.seatMap.map(i => S.tourProfiles[i] ?? 'gto'), hero: S.heroSeat, expert: expertHook };
   return { payouts: payoutsNow(), rng };
+}
+/** The expert bot's state for a hand seat (null if that seat is not an expert bot in cash / the tournament). */
+function expertState(seat: number): ExpertState | null {
+  if (seat === S.heroSeat) return null;
+  let prof: Profile | undefined;
+  if (S.mode === 'cash' && S.cash) prof = S.cash.table.seats[seat]?.profile as Profile;
+  else if (S.mode === 'tour' && S.t) prof = S.tourProfiles[S.t.seatMap[seat]];
+  if (prof !== 'expert' || !S.names[seat]) return null;
+  return (S.experts[`${S.mode}:${S.names[seat]}`] ??= newExpertState(rng));
+}
+function expertHook(h: Hand, seat: number) {
+  const st = expertState(seat);
+  return st ? expertView(st, h, seat, S.names, S.mode === 'tour' ? payoutsNow() : undefined) : null;
+}
+/** After a hand: every expert bot learns from it (actions and shown cards only). */
+function expertsLearn(h: Hand) {
+  for (let seat = 0; seat < h.n; seat++) { const st = expertState(seat); if (st) expertObserve(st, h, seat, S.names, rng); }
+}
+/** Drop the expert states of one mode (a new tournament / cash session starts fresh reads). */
+function resetExperts(mode: 'cash' | 'tour') { for (const k of Object.keys(S.experts)) if (k.startsWith(mode + ':')) delete S.experts[k]; }
+/**
+ * Context for the hand model and the hero's advice: in a tournament the bots' types stay hidden, so ranges
+ * and solves model every player as GTO (bots still bend their own actions through ctxNow()).
+ */
+function modelCtx(): AdvisorCtx {
+  const c = ctxNow();
+  return c.profiles ? { ...c, profiles: undefined, hero: undefined } : c;
 }
 const unitOf = (a: { unit?: string } | null | undefined) => (a?.unit === 'bb' ? 'bb' : '$');
 function fmtEV(x: number, unit: string) { return unit === 'bb' ? `${x >= 0 ? '' : '-'}${Math.abs(x).toFixed(2)}bb` : money(x * PRIZE_POOL); }
@@ -165,6 +195,7 @@ function newTournament() {
   S.modal = null;
   S.t = new Tournament({ names: ['Bạn', ...BOT_NAMES], rng, handsPerLevel: 10 });
   S.tourProfiles = pickTourProfiles(S.t.players.length, S.set.tourBots ?? 'random', rng);
+  resetExperts('tour');
   nextHand();
 }
 
@@ -188,7 +219,7 @@ function nextHand() {
   S.advice = null; S.showHint = false;
   const h = S.hand!;
   S.model?.dispose();
-  S.model = new HandModel(h, ctxNow());
+  S.model = new HandModel(h, modelCtx());
   const isCash = S.mode === 'cash';
   S.rec = {
     id: Date.now(), ts: Date.now(), game: isCash ? 'cash' : 'tour',
@@ -225,12 +256,12 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
       }
     }
   }
-  if (!a) a = advise(h, seat, ctxNow());
+  if (!a) a = advise(h, seat, seat === S.heroSeat ? modelCtx() : ctxNow());
   // cash and tournament bots bend postflop play toward their profile
   if (isPlay() && seat !== S.heroSeat && h.street > 0) {
     const prof = seatProfile(ctxNow(), seat);
     // GTO bots: only the river value guard (no fold / check-back / flat with the top of the range)
-    if (prof !== 'gto' || h.street === 3) a = profilePostflop(completeOptions(a, h, seat), prof, await botHandAt(h, seat, rng, m));
+    if (prof !== 'gto' || h.street === 3) a = profilePostflop(completeOptions(a, h, seat, prof), prof, await botHandAt(h, seat, rng, m), prof === 'expert' ? expertHook(h, seat) : null);
   }
   // hero postflop in cash: rule-based exploit note against the non-GTO opponents still in the pot
   if (S.mode === 'cash' && S.cash && seat === S.heroSeat && h.street > 0 && !a.exploit) {
@@ -360,6 +391,7 @@ function onHandEnd() {
     parts.push(`${label}${who} thắng ${bbFmt(p.amount)}${how}`);
   });
   S.resultText = parts.join(' · ');
+  expertsLearn(h);
   if (S.mode === 'tour') {
     const busted = S.t!.finishHand();
     if (busted.length) S.resultText += ' · Loại: ' + busted.map(b => `${b.name} (hạng ${b.place})`).join(', ');
@@ -445,7 +477,7 @@ function enterReview() { leavePlay(); S.mode = 'review'; S.modal = null; S.histL
 
 // ---------------- cash game ----------------
 function resolveProfiles(cfg: CashConfig): Profile[] {
-  const pool: Profile[] = ['gto', 'nit', 'station', 'maniac'];
+  const pool: Profile[] = ['gto', 'nit', 'station', 'maniac', 'expert'];
   return ['gto', ...cfg.profiles.map(p => (p === 'random' ? pool[Math.floor(rng() * pool.length)] : p) as Profile)];
 }
 function startCash() {
@@ -456,6 +488,7 @@ function startCash() {
   const profiles = resolveProfiles(S.cashCfg);
   const table = new CashTable({ names: ['Bạn', ...BOT_NAMES], profiles, depthBB: S.cashCfg.depth, rng });
   S.cash = { table, depth: S.cashCfg.depth, net: [], ev: [] };
+  resetExperts('cash');
   S.cashSetup = false;
   S.mode = 'cash';
   S.simText = '';
@@ -468,6 +501,7 @@ function persistCash() {
   saveCashSession({
     depth: c.depth, button: c.table.button, handNo: c.table.handNo, net: c.net.slice(-2000), ev: c.ev.slice(-2000), inbox: c.table.inbox || undefined,
     seats: c.table.seats.map(x => ({ name: x.name, isHero: x.isHero, profile: x.profile, stack: x.stack, buyIn: x.buyIn, hud: { ...x.hud } })),
+    expert: Object.fromEntries(Object.entries(S.experts).filter(([k]) => k.startsWith('cash:'))),
   });
 }
 function restoreCash(sv: NonNullable<ReturnType<typeof loadCashSession>>) {
@@ -477,6 +511,8 @@ function restoreCash(sv: NonNullable<ReturnType<typeof loadCashSession>>) {
   table.handNo = sv.handNo;
   table.inbox = sv.inbox ?? 0;
   S.cash = { table, depth: sv.depth, net: sv.net ?? [], ev: sv.ev ?? [] };
+  resetExperts('cash');
+  for (const [k, v] of Object.entries(sv.expert ?? {})) if (k.startsWith('cash:')) S.experts[k] = reviveExpertState(v, rng);
   S.mode = 'cash';
   S.cashSetup = false;
 }
@@ -1042,7 +1078,7 @@ function comboCount(i: number) { const r = Math.floor(i / 13), c = i % 13; retur
 
 function cashSetupHTML(): string {
   const c = S.cashCfg;
-  const opts: [string, string][] = [['gto', 'GTO'], ['nit', 'Nit (quá chặt)'], ['station', 'Calling station'], ['maniac', 'Maniac'], ['random', 'Ngẫu nhiên']];
+  const opts: [string, string][] = [['gto', 'GTO'], ['nit', 'Nit (quá chặt)'], ['station', 'Calling station'], ['maniac', 'Maniac (LAG)'], ['expert', 'Expert'], ['random', 'Ngẫu nhiên']];
   const saved = loadCashSession();
   return `<div class="panel cash-setup"><h3>Bàn cash 6-max</h3>
     <div class="note" style="margin-bottom:12px">Bạn ngồi với 5 bot, blinds 0.5/1bb, không rake, tự top-up về stack đầu khi thấp hơn. Bot GTO dùng range preflop giải sẵn và solver turn/river; các kiểu khác lệch khỏi GTO theo cách riêng để bạn luyện khai thác.</div>
@@ -1053,7 +1089,7 @@ function cashSetupHTML(): string {
     ${loadWallet() ? `<div class="note warn" style="margin-top:12px">Chip Cash của bạn đang ở bàn bạn bè. Rời bàn đó để chip về lại, rồi mới tạo được phiên mới (nếu không số chip mang sang sẽ không có chỗ về).</div>` : ''}
     <button class="btn primary" data-act="cash-start" style="margin-top:14px;width:100%" ${loadWallet() ? 'disabled' : ''}>Bắt đầu phiên mới</button>
     ${saved && S.cash ? `<button class="btn" data-act="cash-resume" style="margin-top:8px;width:100%">Quay lại phiên đang chơi</button>` : ''}
-    <div class="ptypes">${(['gto', 'nit', 'station', 'maniac'] as Profile[]).map(p => `<div><span class="ptag" style="--pc:${PROFILE_INFO[p].color}">${PROFILE_INFO[p].short}</span> ${PROFILE_INFO[p].exploit}</div>`).join('')}</div>
+    <div class="ptypes">${(['gto', 'nit', 'station', 'maniac', 'expert'] as Profile[]).map(p => `<div><span class="ptag" style="--pc:${PROFILE_INFO[p].color}">${PROFILE_INFO[p].short}</span> ${PROFILE_INFO[p].exploit}</div>`).join('')}</div>
   </div>`;
 }
 
@@ -1209,7 +1245,7 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Tốc độ bot</span>${sel('speed', [['slow', 'Chậm'], ['normal', 'Thường'], ['fast', 'Nhanh']], st.speed)}</div>
       <div class="cfg-row"><span>Sang ván mới</span>${sel('autoNext', [[0, 'Bấm tay'], [2, 'Tự động sau 2 giây'], [4, 'Tự động sau 4 giây']], st.autoNext)}</div>
       <div class="cfg-row"><span>Kiểu bot (Giải đấu)</span>${sel('tourBots', [['random', 'Ngẫu nhiên (ẩn kiểu)'], ['gto', 'Toàn GTO']], st.tourBots ?? 'random')}</div>
-      <div class="note">Ngẫu nhiên: mỗi bot trong giải được chia một kiểu (GTO, Nit, Calling station, Maniac…) nhưng không hiện ra, để bạn tự đọc đối thủ. Kiểu của từng bot hiện ở màn kết quả khi giải kết thúc. Áp dụng từ giải mới.</div>
+      <div class="note">Ngẫu nhiên: mỗi bot trong giải được chia một kiểu (GTO, Nit, Calling station, Maniac, Expert) nhưng không hiện ra, để bạn tự đọc đối thủ. Kiểu của từng bot hiện ở màn kết quả khi giải kết thúc. Áp dụng từ giải mới.</div>
       <div class="cfg-row"><span>Lật bài bot khi hết ván</span>${sel('revealBots', [['dealt', 'Mọi ván bạn được chia bài'], ['stayed', 'Chỉ khi bạn chưa fold'], ['off', 'Tắt (chỉ lật khi showdown)']], st.revealBots)}</div>
       <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
       <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>

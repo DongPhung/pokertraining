@@ -203,6 +203,8 @@ export interface CashSession {
   ev: number[]; // hero cumulative all-in-adjusted net (bb)
   /** chips returned from the friends table that wait for the running hand to end */
   inbox?: number;
+  /** expert bots' states (reads on the players, current gear) by `cash:${name}` */
+  expert?: Record<string, unknown>;
 }
 export function loadCashSession(): CashSession | null { return load<CashSession | null>(KEY_CASH, null); }
 export function saveCashSession(s: CashSession | null) { if (s) save(KEY_CASH, s); else { try { localStorage.removeItem(KEY_CASH); } catch { /* ignore */ } } }

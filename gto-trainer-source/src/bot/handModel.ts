@@ -4,7 +4,7 @@ import { NUM_COMBOS, COMBO_C1, COMBO_C2, comboIndex, COMBO_CLASS } from '../gto/
 import { NUM_CLASSES } from '../gto/handclass';
 import type { PathStep, PFSpot, PFAct } from '../gto/postflopSolver';
 import type { PFNode } from '../gto/pfShared';
-import { pfSolve, pfQuery, pfFree, pfReach, pfExploit, deviceSpeed } from '../gto/solverClient';
+import { pfSolve, pfQuery, pfFree, pfReach, pfExploit, deviceSpeed, knownDeviceSpeed } from '../gto/solverClient';
 import type { ExploitInfo, SolverLock } from '../gto/postflopSolver';
 import type { Profile } from './profiles';
 import { classifyFlopSpot } from '../gto/flopSpots';
@@ -14,7 +14,8 @@ import { profilePostflop } from './profiles';
 import { comboStrengths } from './strength';
 import { boardScare, type BendHand } from './profileBend';
 import { seatProfile } from './tourProfiles';
-import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
+import { COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
+import { RangeTracker, policyFromRanges, probClass } from './multiway';
 import { preflopRanges, probOf, FLOOR } from './rangeInfer';
 import { matchOption } from '../trainer/trainer';
 
@@ -38,6 +39,8 @@ export const FLOP_PARAMS: Record<TreeName, { ms: number; iters: number; combos: 
 export const RIVER_SOLVE_MS = 900;
 export const RIVER_SOLVE_ITERS = 300;
 export const RIVER_MAX_COMBOS = 260;
+/** River re-solve from tracked ranges (no valid turn solve) only on devices at least this fast (bench ms). */
+export const RESOLVE_MAX_BENCH_MS = 600;
 /** 'auto' uses the full tree when the device benchmark (see runBench) takes at most this many ms. */
 export const FULL_TREE_MAX_BENCH_MS = 190;
 // kept for older callers
@@ -140,6 +143,9 @@ export class HandModel {
   solve: { sid: number; iterations: number; conv: number; tree: TreeName; street: 2 | 3; oop: number; ip: number; path: PathStep[]; riverAdded: boolean; valid: boolean } | null = null;
   private solving: Promise<void> | null = null;
   private flopCache = new Map<string, Map<number, Advice>>();
+  /** multiway pots: ranges of everyone in the pot, tracked with the multiway policy */
+  private mw: RangeTracker | null = null;
+  private mwFailed = false;
 
   constructor(h: Hand, ctx: AdvisorCtx) {
     this.h = h;
@@ -231,22 +237,70 @@ export class HandModel {
     return out;
   }
 
-  private equityPolicies(seat: number): Map<number, Advice> {
+  /** Per-combo policy of `seat` from the tracked heads-up ranges (no solve): the multiway/fallback policy. */
+  private equityPolicies(seat: number, note = 'Policy: range theo dõi theo hành động'): Map<number, Advice> {
     const opp = this.hu![0] === seat ? this.hu![1] : this.hu![0];
     const mine = this.ranges.get(seat)!, oppR = this.ranges.get(opp)!;
-    const eqs = this.comboEquities(mine, oppR);
-    // make sure the real hand is present
     const real = comboIndex(this.h.hole[seat][0], this.h.hole[seat][1]);
-    if (!eqs.has(real)) {
-      const tmp = new Float64Array(NUM_COMBOS); tmp[real] = 1;
-      for (const [k, v] of this.comboEquities(tmp, oppR)) eqs.set(k, v);
+    return policyFromRanges(this.h, seat, mine, [{ seat: opp, w: oppR }], this.ctx, [real], ` · ${note}`).map;
+  }
+
+  // ---------------- multiway (and turn/river without a valid solve) ----------------
+  /** Tracker of every player's range in a pot that was not heads-up on the flop. */
+  private tracker(): RangeTracker | null {
+    if (this.mw || this.mwFailed) return this.mw;
+    try {
+      const t = new RangeTracker(this.h, this.ctx, (seat, adv, _c, _s, hand) => this.bend(seat, adv, () => hand) ?? adv);
+      if (t.ok) this.mw = t; else this.mwFailed = true;
+    } catch (e) { console.error(e); this.mwFailed = true; }
+    return this.mw;
+  }
+
+  /**
+   * A multiway pot that is heads-up at the start of the turn or river: hand the two tracked ranges to the
+   * heads-up model so the street is solved like any heads-up pot.
+   */
+  private adoptHeadsUp(): boolean {
+    const h = this.h;
+    if (this.hu || h.street < 2 || h.log.some(e => e.street === h.street)) return false;
+    const active = h.folded.map((f, i) => (f ? -1 : i)).filter(i => i >= 0);
+    if (active.length !== 2) return false;
+    const t = this.tracker();
+    if (!t) return false;
+    t.sync(h);
+    const a = t.ranges.get(active[0]), b = t.ranges.get(active[1]);
+    if (!a || !b) return false;
+    this.ranges = new Map([[active[0], Float64Array.from(a)], [active[1], Float64Array.from(b)]]);
+    this.hu = [active[0], active[1]];
+    return true;
+  }
+
+  /** Update a heads-up range with the policy (turn/river after the solve went off its tree, or none ran). */
+  private policyObserve(seat: number, a: Action) {
+    const key = matchOption(this.h, a);
+    const w = this.ranges.get(seat);
+    if (!w) return;
+    const pol = this.equityPolicies(seat);
+    for (let k = 0; k < NUM_COMBOS; k++) {
+      if (!(w[k] > 0)) continue;
+      const adv = this.bend(seat, pol.get(k));
+      w[k] = adv ? w[k] * Math.max(FLOOR, probClass(adv, key)) : 0;
     }
-    const m = new Map<number, Advice>();
-    for (const [k, e] of eqs) {
-      m.set(k, postflopPolicy(this.h, seat, COMBO_CLASS[k], e,
-        `Policy flop: equity ~${(e * 100).toFixed(0)}% vs range đối thủ (cập nhật theo hành động)`));
-    }
-    return m;
+  }
+
+  /** Take the ranges from the solve at its last valid node (before it went off its tree). */
+  private async rangesFromSolve(): Promise<void> {
+    const s = this.solve;
+    if (!s) return;
+    const tgt = this.exploitTarget();
+    const lock: SolverLock | null = tgt ? { p: tgt.bot === s.oop ? 0 : 1, profile: tgt.profile } : null;
+    let reach: [Float64Array, Float64Array] | null = null;
+    try { reach = await pfReach(s.sid, s.path, lock); } catch (e) { console.error(e); }
+    if (!reach) return;
+    const mass = (r: ArrayLike<number>) => { let t = 0; for (let i = 0; i < r.length; i++) t += r[i]; return t; };
+    if (mass(reach[0]) <= 1e-9 || mass(reach[1]) <= 1e-9) return;
+    this.ranges.set(s.oop, Float64Array.from(reach[0]));
+    this.ranges.set(s.ip, Float64Array.from(reach[1]));
   }
 
   // ---------------- flop: pre-solved data ----------------
@@ -405,6 +459,7 @@ export class HandModel {
     const h = this.h;
     if (h.finished || h.street < 1) return false;
     this.initRanges();
+    if (!this.hu) this.adoptHeadsUp();
     if (!this.hu || this.solving) return false;
     if (this.hu.some(s => h.folded[s])) return false;
     if (this.hu.some(s => h.stacks[s] === 0)) return false;
@@ -414,8 +469,12 @@ export class HandModel {
       return !!f && f.src === 'solve' && f.sid === undefined && f.valid && fresh;
     }
     if (h.street === 2) return !this.solve && fresh;
-    // river: re-solve with the full river tree from the turn solve's ranges
-    return h.street === 3 && fresh && !!this.solve && this.solve.valid && this.solve.street === 2;
+    // river: re-solve with the full river tree from the turn solve's ranges, or from the tracked ranges when
+    // the turn had no valid solve (off-tree action, multiway turn) — unless the device is slow
+    if (h.street !== 3 || !fresh) return false;
+    if (this.solve && this.solve.valid) return this.solve.street === 2;
+    const speed = knownDeviceSpeed();
+    return speed === null || speed <= RESOLVE_MAX_BENCH_MS;
   }
 
   private seatsOrder(): [number, number] {
@@ -472,14 +531,25 @@ export class HandModel {
         this.solve = { sid: r.sid, iterations: r.iterations, conv: r.conv, tree, street: 2, oop, ip, path: [], riverAdded: false, valid: true };
         return;
       }
-      const old = this.solve!;
-      this.syncRiver();
-      // the bot's range on the river is the one it really plays to (strategy bent by its profile)
-      const tgt = this.exploitTarget();
-      const lock: SolverLock | null = tgt ? { p: tgt.bot === old.oop ? 0 : 1, profile: tgt.profile } : null;
-      const reach = await pfReach(old.sid, old.path, lock);
+      const old = this.solve && this.solve.valid ? this.solve : null;
       const mass = (r: ArrayLike<number>) => { let t = 0; for (let i = 0; i < r.length; i++) t += r[i]; return t; };
-      if (!reach || mass(reach[0]) <= 1e-9 || mass(reach[1]) <= 1e-9) { old.valid = false; return; }
+      let reach: [Float64Array, Float64Array] | null;
+      if (old) {
+        this.syncRiver();
+        // the bot's range on the river is the one it really plays to (strategy bent by its profile)
+        const tgt = this.exploitTarget();
+        const lock: SolverLock | null = tgt ? { p: tgt.bot === old.oop ? 0 : 1, profile: tgt.profile } : null;
+        reach = await pfReach(old.sid, old.path, lock);
+        if (!reach || mass(reach[0]) <= 1e-9 || mass(reach[1]) <= 1e-9) { old.valid = false; return; }
+      } else {
+        // no valid turn solve: re-solve the river from the tracked ranges (real pot and stacks)
+        const a = this.ranges.get(oop), b = this.ranges.get(ip);
+        if (!a || !b || mass(a) <= 1e-9 || mass(b) <= 1e-9) return;
+        const board = h.board.slice(0, 5);
+        const clean = (r: Float64Array) => Float64Array.from(r, (x, k) => (board.includes(COMBO_C1[k]) || board.includes(COMBO_C2[k]) ? 0 : x));
+        reach = [clean(a), clean(b)];
+        if (mass(reach[0]) <= 1e-9 || mass(reach[1]) <= 1e-9) return;
+      }
       const spot: PFSpot = {
         ...this.baseSpot(oop, ip),
         board: h.board.slice(0, 5),
@@ -487,7 +557,7 @@ export class HandModel {
         maxCombos: RIVER_MAX_COMBOS, tree: 'full',
       };
       const r = await pfSolve(spot, { timeMs: RIVER_SOLVE_MS, maxIters: RIVER_SOLVE_ITERS });
-      pfFree(old.sid);
+      if (this.solve) pfFree(this.solve.sid);
       this.solve = { sid: r.sid, iterations: r.iterations, conv: r.conv, tree: 'full', street: 3, oop, ip, path: [], riverAdded: true, valid: true };
     })();
     try { await this.solving; } finally { this.solving = null; }
@@ -562,14 +632,17 @@ export class HandModel {
       }
       return;
     }
-    if (this.solve && this.solve.valid) {
+    if (this.solving) await this.solving;
+    if (this.solve && this.solve.valid && (this.solve.street === h.street || (h.street === 3 && this.solve.street === 2))) {
       this.syncRiver();
       const node = await pfQuery(this.solve.sid, this.solve.path, []);
-      if (!node) { this.solve.valid = false; return; }
-      const idx = this.mapAction(node, a);
-      if (idx < 0) { this.solve.valid = false; return; }
-      this.solve.path.push({ a: idx });
+      const idx = node ? this.mapAction(node, a) : -1;
+      if (idx >= 0) { this.solve.path.push({ a: idx }); return; }
+      // off the solve's tree: take the ranges at the last valid node and go on with the policy
+      await this.rangesFromSolve();
+      this.solve.valid = false;
     }
+    this.policyObserve(seat, a);
   }
 
   /** Advice for `seat` at the current postflop decision, or null if the model has none. */
@@ -577,7 +650,14 @@ export class HandModel {
     const h = this.h;
     if (h.street === 0) return null;
     this.initRanges();
-    if (!this.hu || !this.hu.includes(seat)) return null;
+    if (!this.hu) this.adoptHeadsUp();
+    if (!this.hu) {
+      // multiway: tracked-range policy
+      const t = this.tracker();
+      if (!t || !t.ranges.has(seat) || h.folded[seat]) return null;
+      try { return t.advice(h, seat); } catch (e) { console.error(e); return null; }
+    }
+    if (!this.hu.includes(seat)) return null;
     const combo = comboIndex(h.hole[seat][0], h.hole[seat][1]);
     if (this.solving) await this.solving;
     if (h.street === 1) {
@@ -597,10 +677,11 @@ export class HandModel {
       }
       return (await this.flopPolicies(seat)).get(combo) ?? null;
     }
-    if (!this.solve || !this.solve.valid) return null;
+    const viaPolicy = () => this.equityPolicies(seat, this.solve ? 'lời giải ra khỏi cây cược, dùng policy trên range theo dõi' : 'chưa có lời giải, dùng policy trên range theo dõi').get(combo) ?? null;
+    if (!this.solve || !this.solve.valid || (this.solve.street !== h.street && !(h.street === 3 && this.solve.street === 2))) return viaPolicy();
     this.syncRiver();
     const node = await pfQuery(this.solve.sid, this.solve.path, [combo]);
-    if (!node) { this.solve.valid = false; return null; }
+    if (!node) { this.solve.valid = false; return viaPolicy(); }
     return this.nodeAdvice(seat, combo, node,
       `Solver ${h.street === 2 ? 'turn' : 'river'} HU ${this.ctx.cash ? 'chip EV' : 'có ICM'} (${solveNote(this.solve)})`,
       { iters: this.solve.iterations, conv: this.solve.conv });
@@ -712,7 +793,12 @@ export class HandModel {
     const h = this.h;
     if (h.street === 0) return null;
     this.initRanges();
-    if (!this.hu || !this.hu.includes(seat)) return null;
+    if (!this.hu) {
+      const t = this.tracker();
+      if (!t || !t.ranges.has(seat) || h.folded[seat]) return null;
+      try { return t.strength(h, seat, comboIndex(h.hole[seat][0], h.hole[seat][1])).eq; } catch { return null; }
+    }
+    if (!this.hu.includes(seat)) return null;
     const opp = this.hu[0] === seat ? this.hu[1] : this.hu[0];
     const oppR = this.ranges.get(opp);
     if (!oppR) return null;

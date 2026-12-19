@@ -14,8 +14,9 @@ import { advise, sampleAction, type AdvisorCtx } from '../bot/advisor';
 import { profilePostflop, type Profile } from '../bot/profiles';
 import { botHandQuick, completeOptions } from '../bot/botHand';
 import { cashSolver, lockedSolver } from '../bot/cashAdvisor';
+import { expertView, type ExpertState } from '../bot/expert';
 
-export const BOT_PROFILES: Profile[] = ['gto', 'nit', 'station', 'maniac'];
+export const BOT_PROFILES: Profile[] = ['gto', 'nit', 'station', 'maniac', 'expert'];
 export const BOT_NAMES = ['Akira', 'Mei', 'Sora', 'Ren', 'Yuki', 'Haru', 'Kai', 'Nao'];
 const DEPTH_BB = 200;
 
@@ -30,7 +31,7 @@ export function warmBots() {
   cashSolver(DEPTH_BB).evaluateCached();
   const h6 = new Hand({ stacks: new Array(6).fill(DEPTH_BB * 100), button: 3, sb: 50, bb: 100, ante: 0, deck: Array.from({ length: 52 }, (_, i) => i) });
   for (const p of BOT_PROFILES) for (let i = 0; i < 6; i++) {
-    if (p === 'gto') continue;
+    if (p === 'gto' || p === 'expert') continue;
     const profiles = new Array<Profile>(6).fill('gto'); profiles[i] = p;
     lockedSolver(h6, { depth: DEPTH_BB, profiles, hero: -1 });
   }
@@ -130,20 +131,29 @@ export function sixMaxView(h: Hand, seat: number, randInt: (n: number) => number
   return { h6, seat6, realOf };
 }
 
-/** One bot decision. `randInt` drives both the hidden-card filling and the mixed-strategy sampling. */
-export function botAction(h: Hand, seat: number, profile: Profile, randInt: (n: number) => number): Action {
+/**
+ * One bot decision. `randInt` drives both the hidden-card filling and the mixed-strategy sampling.
+ * `expert`: an expert bot's state and a stable key per hand seat (player ids) for its reads on the players.
+ */
+export function botAction(h: Hand, seat: number, profile: Profile, randInt: (n: number) => number,
+  expert?: { state: ExpertState; keys: readonly string[] } | null): Action {
   const rng = () => randInt(0x40000000) / 0x40000000;
   const profilesFor = (n: number, me: number) => Array.from({ length: n }, (_, i) => (i === me ? profile : 'gto') as Profile);
   if (h.street === 0) {
     const six = sixMaxView(h, seat, randInt);
     if (six) {
-      const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(6, six.seat6), hero: -1 } };
+      const keys6 = six.realOf.map(r => (r < 0 || !expert ? '' : expert.keys[r]));
+      const ctx: AdvisorCtx = {
+        payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(6, six.seat6), hero: -1 },
+        expert: expert && profile === 'expert' ? (hh, s) => expertView(expert.state, hh, s, keys6) : undefined,
+      };
       return sampleAction(advise(six.h6, six.seat6, ctx), rng).action;
     }
   }
   const view = redactedHand(h, seat, randInt);
-  const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(h.n, seat), hero: -1 } };
+  const exHook = expert && profile === 'expert' ? (hh: Hand, s: number) => expertView(expert.state, hh, s, expert.keys) : undefined;
+  const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: DEPTH_BB, profiles: profilesFor(h.n, seat), hero: -1 }, lite: true, expert: exHook };
   let adv = advise(view, seat, ctx);
-  if (h.street > 0 && (profile !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, view, seat), profile, () => botHandQuick(view, seat, rng, null, 150)); // few trials: the room server has a small CPU budget
+  if (h.street > 0 && (profile !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, view, seat, profile), profile, () => botHandQuick(view, seat, rng, null, 150), exHook?.(view, seat) ?? null); // few trials: the room server has a small CPU budget
   return sampleAction(adv, rng).action;
 }
