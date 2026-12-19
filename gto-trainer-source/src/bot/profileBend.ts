@@ -225,7 +225,7 @@ function expertRule(x: BendCtx) {
   if (!facing) {
     if (weak) {
       // bluff more vs over-folders / in position / on scare cards / when it covers near a pay jump, less vs stations
-      let mul = 1 + 2.2 * v.fold + (lag ? 0.3 : tag ? -0.3 : 0) + (v.ip ? 0.06 : -0.04) + (st > 1 ? 0.35 * (sc - 0.4) : 0) + 0.35 * Math.max(0, v.icm);
+      let mul = 1 + 2.2 * v.fold + (lag ? 0.2 : tag ? -0.2 : 0) + (v.ip ? 0.06 : -0.04) + (st > 1 ? 0.35 * (sc - 0.4) : 0) + 0.35 * Math.max(0, v.icm);
       if (b === 'air' && st === 3 && hand.s > 0.25) mul *= 0.6; // river: weak showdown hands check
       setAggr(x, a0 * clamp(mul, 0.25, 2.2) + (lag && b === 'draw' ? 0.08 : 0));
     } else if (b === 'medium') {
@@ -237,8 +237,8 @@ function expertRule(x: BendCtx) {
       setAggr(x, a0 * (1 - (trap ? 0.35 : 0) - Math.min(0.3, 2 * Math.max(0, v.aggr))));
     } else if (v.fold < -0.04) setAggr(x, a0 + (1 - a0) * Math.min(0.5, -2 * v.fold));
     // sizes: bigger vs stations, smaller vs folders; all-in when the stack is short
-    const big = 0.3 + clamp(-2 * v.fold, -0.2, 0.35) + (lag ? 0.08 : 0);
-    const small = 0.3 + clamp(2 * v.fold, -0.2, 0.3) + (tag ? 0.08 : 0);
+    const big = 0.25 + clamp(-2 * v.fold, -0.15, 0.35) + (lag ? 0.08 : 0);
+    const small = 0.35 + clamp(2 * v.fold, -0.2, 0.3) + (tag ? 0.08 : 0);
     balanceSizes(x, { small: Math.max(0.05, small), mid: 0.4, big: Math.max(0.05, big), allin: v.spr <= 1.2 ? 0.8 : v.spr <= 2.5 ? 0.15 : 0.03 });
     return;
   }

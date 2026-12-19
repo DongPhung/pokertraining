@@ -35,7 +35,9 @@ export function botHandQuick(h: Hand, seat: number, rng: () => number, oppRange?
  */
 export function completeOptions(adv: Advice, h: Hand, seat: number, profile?: Profile): Advice {
   const L = h.legal();
-  if ((profile === 'maniac' || profile === 'expert') && L.toCall === 0 && L.canRaise) adv = canonicalBets(adv, h, seat);
+  // the maniac sizes from its own polarized set; the expert keeps the spot's sizes (the multiway policy uses one
+  // size per spot, solver nodes offer the same sizes to every combo) and spreads its bets over them evenly
+  if (profile === 'maniac' && L.toCall === 0 && L.canRaise) adv = canonicalBets(adv, h, seat);
   const have = new Set(adv.options.map(o => o.key));
   const add: AdviceOption[] = [];
   const unit = Math.max(1, h.bb / 10);
@@ -58,11 +60,11 @@ export function completeOptions(adv: Advice, h: Hand, seat: number, profile?: Pr
   return add.length ? { ...adv, options: [...adv.options, ...add] } : adv;
 }
 
-/** Bet sizes (share of the pot) the balanced-sizing profiles choose from when the advice is not a solver node. */
+/** Bet sizes (share of the pot) the maniac chooses from when the advice is not a solver node. */
 export const CANON_BETS = [0.33, 0.75, 1.25];
 
 /**
- * First to act, for the profiles that size value and bluffs alike (maniac, expert): outside a solver node the
+ * First to act, for the maniac (sizes value and bluffs alike from a polarized set): outside a solver node the
  * policy's bet size can depend on the hand, so replace its bets by one fixed set (33% / 75% / 125% pot + all-in),
  * each bet's frequency going to the closest size. Solver nodes already offer the same sizes to every combo.
  */
