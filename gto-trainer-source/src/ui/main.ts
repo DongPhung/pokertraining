@@ -28,8 +28,10 @@ import {
   loadCashSession, saveCashSession, loadCashConfig, saveCashConfig, loadSettings, saveSettings, type Settings, type CashConfig, type HandRecord, type StatsByCat, type StoredFeedback, type DrillConfig,
   loadMttRecent, clearMttRecent, type MttHandRecord,
 } from '../trainer/records';
+import { MttSession, recordMttHand } from '../trainer/mttSession';
+import { mttLevelAt, type MttEvent } from '../engine/mtt';
 
-type Mode = 'tour' | 'cash' | 'drill' | 'review' | 'pvp';
+type Mode = 'tour' | 'mtt' | 'cash' | 'drill' | 'review' | 'pvp';
 type DrillKind = 'pf-open' | 'pf-call' | 'pre-open' | 'pre-vsraise' | 'cash-rfi' | 'cash-vsopen' | 'cash-vs3bet' | 'cash-bvb';
 
 const BOT_NAMES = ['Akira', 'Mei', 'Sora', 'Ren', 'Yuki'];
@@ -39,6 +41,9 @@ const SLOTS = [
 const DRILL_SLOTS: Record<number, number[]> = { 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 5], 5: [0, 1, 2, 4, 5], 6: [0, 1, 2, 3, 4, 5] };
 
 const rng = makeRng();
+const KEY_TOUR_KIND = 'gtoft.v1.tourKind';
+function loadTourKind(): 'ft' | 'mtt' { try { return localStorage.getItem(KEY_TOUR_KIND) === 'mtt' ? 'mtt' : 'ft'; } catch { return 'ft'; } }
+function setTourKind(k: 'ft' | 'mtt') { S.tourKind = k; try { localStorage.setItem(KEY_TOUR_KIND, k); } catch { /* ignore */ } }
 
 const S = {
   mode: 'tour' as Mode,
@@ -50,7 +55,7 @@ const S = {
   hand: null as Hand | null,
   names: [] as string[], // by hand seat
   slots: [] as number[], // slot per hand seat
-  ghosts: [] as { slot: number; name: string; text: string }[],
+  ghosts: [] as { slot: number; name: string; text: string; empty?: boolean }[],
   heroSeat: 0,
   waitingHero: false,
   raiseTo: 0,
@@ -93,12 +98,31 @@ const S = {
   drillCfg: loadDrillConfig() as DrillConfig,
   drillMsg: '',
   viewBB: null as number | null,
-  saved: {} as Partial<Record<'tour' | 'cash', Record<string, unknown>>>,
+  saved: {} as Partial<Record<'tour' | 'mtt' | 'cash', Record<string, unknown>>>,
   cash: null as null | { table: CashTable; depth: number; net: number[]; ev: number[] },
   cashCfg: loadCashConfig() as CashConfig,
   cashSetup: false,
   simText: '',
   drillKind: '' as DrillKind | '',
+  /** which tournament the Giải đấu tab opens: the final table or the 100-player MTT */
+  tourKind: loadTourKind(),
+  /** the 100-player tournament (null = none started / restored yet) */
+  mtt: null as MttSession | null,
+  /** MTT: the hero asked for the next hand but the table can't deal yet (hand-for-hand, rebalance) */
+  mttWait: false,
+  /** MTT: active (visible, in-mode) ms of the hero hand in progress */
+  mttHandMs: 0,
+  /** MTT: the "Sảnh giải" sheet and its tab */
+  mttLobby: null as null | 'rank' | 'pay' | 'blinds',
+  /** MTT: result / standings modal */
+  mttResult: false,
+  /** MTT: fast-forward after the hero is out */
+  mttFF: null as null | { alive0: number; alive: number },
+  /** MTT: latest bust at another table (one quiet line) */
+  mttTicker: '',
+  /** MTT: graded decisions of this tournament (kept apart from the final table's list) */
+  mttHistory: [] as Feedback[],
+  mttSavedAt: 0,
 };
 
 const app = document.getElementById('app')!;
@@ -118,7 +142,7 @@ function dealCls(c: Card): string {
   return 'deal';
 }
 const payoutsNow = () => PAYOUTS;
-const isPlay = () => S.mode === 'tour' || S.mode === 'cash';
+const isPlay = () => S.mode === 'tour' || S.mode === 'mtt' || S.mode === 'cash';
 const isCashDrill = () => S.mode === 'drill' && S.drillKind.startsWith('cash');
 /** Advisor context for the current mode (cash adds the solver depth and each seat's profile). */
 function ctxNow(): AdvisorCtx {
@@ -128,11 +152,14 @@ function ctxNow(): AdvisorCtx {
   if (isCashDrill()) return { payouts: [1], rng, cash: { depth: S.drillCfg.cashDepth, profiles: S.names.map(() => 'gto' as Profile), hero: S.heroSeat } };
   // tournament: bots play their (hidden) types; the hero's trainer stays GTO
   if (S.mode === 'tour' && S.t) return { payouts: payoutsNow(), rng, profiles: S.t.seatMap.map(i => S.tourProfiles[i] ?? 'gto'), hero: S.heroSeat, expert: expertHook };
+  // 100-player MTT: field ICM (stacks at the other tables, frozen at the deal) + the tournament's remaining payouts
+  if (S.mode === 'mtt' && S.mtt?.cur) return S.mtt.advisorCtx(rng, expertHook);
   return { payouts: payoutsNow(), rng };
 }
 /** The expert bot's state for a hand seat (null if that seat is not an expert bot in cash / the tournament). */
 function expertState(seat: number): ExpertState | null {
   if (seat === S.heroSeat) return null;
+  if (S.mode === 'mtt') return S.mtt ? S.mtt.expertState(seat) : null; // kept by player id across table moves
   let prof: Profile | undefined;
   if (S.mode === 'cash' && S.cash) prof = S.cash.table.seats[seat]?.profile as Profile;
   else if (S.mode === 'tour' && S.t) prof = S.tourProfiles[S.t.seatMap[seat]];
@@ -140,6 +167,7 @@ function expertState(seat: number): ExpertState | null {
   return (S.experts[`${S.mode}:${S.names[seat]}`] ??= newExpertState(rng));
 }
 function expertHook(h: Hand, seat: number) {
+  if (S.mode === 'mtt') return S.mtt ? S.mtt.expertView(h, seat) : null;
   const st = expertState(seat);
   return st ? expertView(st, h, seat, S.names, S.mode === 'tour' ? payoutsNow() : undefined) : null;
 }
@@ -211,6 +239,7 @@ function nextHand() {
   clearTimeout(S.autoTimer);
   newDealKey();
   if (S.mode === 'cash') nextCashHand();
+  else if (S.mode === 'mtt') { if (!mttDeal()) return; }
   else {
     const t = S.t!;
     if (t.isOver()) return endTournament();
@@ -227,16 +256,18 @@ function nextHand() {
   S.model?.dispose();
   S.model = new HandModel(h, modelCtx());
   const isCash = S.mode === 'cash';
+  const mcur = S.mode === 'mtt' ? S.mtt?.cur ?? null : null;
   S.rec = {
     id: Date.now(), ts: Date.now(), game: isCash ? 'cash' : 'tour',
-    handNo: isCash ? S.cash!.table.handNo + 1 : S.t!.handNo + 1, level: isCash ? 0 : S.t!.level + 1, sb: h.sb, bb: h.bb, ante: h.ante,
+    handNo: isCash ? S.cash!.table.handNo + 1 : mcur ? S.mtt!.heroHands + 1 : S.t!.handNo + 1,
+    level: isCash ? 0 : mcur ? mcur.ctx.level : S.t!.level + 1, sb: h.sb, bb: h.bb, ante: h.ante,
     stacks: h.startStacks.slice(), button: h.button, deck: h.deckOrder.slice(), actions: [], names: S.names.slice(),
     slots: S.slots.slice(), ghosts: S.ghosts.map(g => ({ ...g })), heroSeat: S.heroSeat, heroNet: 0, resultText: '', feedback: [],
   };
   if (isCash) { render(); step(); return; }
   S.solving = true;
   render();
-  prepareHand(h, payoutsNow()).then(() => {
+  prepareHand(h, mcur ? mcur.payouts : payoutsNow(), mcur ? mcur.field : undefined).then(() => {
     if (S.hand !== h) return;
     S.solving = false;
     step();
@@ -357,14 +388,21 @@ function heroAct(a: Action) {
   if (!S.waitingHero) return;
   if ((S.set.trainer && isPlay()) || S.mode === 'drill') {
     const adv = S.advice ?? advise(h, S.heroSeat, ctxNow());
-    const handNo = S.mode === 'tour' ? (S.t!.handNo + 1) : S.mode === 'cash' && S.cash ? S.cash.table.handNo + 1 : S.history.length + 1;
+    const handNo = S.mode === 'tour' ? (S.t!.handNo + 1) : S.mode === 'mtt' && S.mtt ? S.mtt.heroHands + 1 : S.mode === 'cash' && S.cash ? S.cash.table.handNo + 1 : S.history.length + 1;
     const fb = gradeDecision(h, S.heroSeat, a, adv, handNo, S.mode === 'cash' && S.set.exploit === 'grade' ? 'exploit' : 'gto');
     S.lastFeedback = fb;
     S.fbHand = h;
-    S.history.unshift(fb);
-    if (S.history.length > 60) S.history.pop();
-    if (unitOf(adv) === 'bb') S.statsBB = updateStats(S.statsBB, fb); else S.stats = updateStats(S.stats, fb);
-    S.allStats = addToStats(S.allStats, fb);
+    if (S.mode === 'mtt' && S.mtt) {
+      // 100-player MTT: graded for this tournament only, never in the all-time stats
+      S.mttHistory.unshift(fb);
+      if (S.mttHistory.length > 60) S.mttHistory.pop();
+      if (unitOf(adv) === 'bb') S.mtt.statsBB = updateStats(S.mtt.statsBB, fb); else S.mtt.stats = updateStats(S.mtt.stats, fb);
+    } else {
+      S.history.unshift(fb);
+      if (S.history.length > 60) S.history.pop();
+      if (unitOf(adv) === 'bb') S.statsBB = updateStats(S.statsBB, fb); else S.stats = updateStats(S.stats, fb);
+      S.allStats = addToStats(S.allStats, fb);
+    }
     if (isPlay() && S.rec) S.rec.feedback.push(storeFeedback(fb, decisionsOf(h).length));
   }
   S.waitingHero = false;
@@ -397,8 +435,9 @@ function onHandEnd() {
     parts.push(`${label}${who} thắng ${bbFmt(p.amount)}${how}`);
   });
   S.resultText = parts.join(' · ');
-  expertsLearn(h);
-  if (S.mode === 'tour') {
+  if (S.mode !== 'mtt') expertsLearn(h); // MTT: the session's experts learn in finishHeroHand
+  if (S.mode === 'mtt' && S.mtt?.cur) mttHandEnd(h);
+  else if (S.mode === 'tour') {
     const busted = S.t!.finishHand();
     if (busted.length) S.resultText += ' · Loại: ' + busted.map(b => `${b.name} (hạng ${b.place})`).join(', ');
     if (S.rec) {
@@ -423,7 +462,7 @@ function onHandEnd() {
     persistCash();
   }
   render();
-  if (S.set.autoNext > 0 && isPlay() && !(S.mode === 'tour' && S.t?.isOver())) {
+  if (S.set.autoNext > 0 && isPlay() && !(S.mode === 'tour' && S.t?.isOver()) && !(S.mode === 'mtt' && (!S.mtt || S.mtt.heroDone() || S.mtt.heroResolving()))) {
     clearTimeout(S.autoTimer);
     const mode = S.mode;
     S.autoTimer = setTimeout(() => { if (S.hand === h && S.handOver && S.mode === mode && !S.settingsOpen) nextHand(); }, S.set.autoNext * 1000);
@@ -443,11 +482,13 @@ function leavePlay() {
   clearTimeout(S.timer);
   const o: Record<string, unknown> = {};
   for (const k of PLAY_KEYS) o[k] = (S as Record<string, unknown>)[k];
-  S.saved[S.mode as 'tour' | 'cash'] = o;
+  S.saved[S.mode as 'tour' | 'mtt' | 'cash'] = o;
+  if (S.mode === 'mtt') { S.mttLobby = null; S.mtt?.save(); } // the MTT clock stops while away
   S.waitingHero = false;
   S.solving = false;
+  S.model = null; // parked with the mode (the next mode's hand must not dispose it)
 }
-function resumePlay(mode: 'tour' | 'cash'): boolean {
+function resumePlay(mode: 'tour' | 'mtt' | 'cash'): boolean {
   const o = S.saved[mode];
   if (!o) return false;
   for (const k of PLAY_KEYS) (S as Record<string, unknown>)[k] = o[k];
@@ -455,12 +496,19 @@ function resumePlay(mode: 'tour' | 'cash'): boolean {
   S.mode = mode;
   S.modal = null;
   S.advice = null; S.showHint = false;
-  if (S.handOver) render(); else step();
+  if (mode === 'mtt' && (!S.hand || !S.mtt?.cur)) { if (S.mttWait) nextHand(); else render(); }
+  else if (S.handOver) render(); else step();
   return true;
 }
 function enterTour() {
+  if (S.mode === 'tour' || S.mode === 'mtt') return;
+  if (S.tourKind === 'mtt') { enterMtt(); return; }
+  enterFinalTable();
+}
+function enterFinalTable() {
   if (S.mode === 'tour') return;
   leavePlay();
+  setTourKind('ft');
   if (!S.t || S.t.isOver() || !resumePlay('tour')) { delete S.saved.tour; newTournament(); }
 }
 function enterCash() {
@@ -585,6 +633,370 @@ function endTournament() {
   };
   render();
 }
+
+// ---------------- 100-player tournament (MTT) ----------------
+/** 1250 → "1.25K", 100000 → "100K", 2500000 → "2.5M" */
+function fmtKM(x: number): string {
+  const f = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  if (x >= 1e6) return f(x / 1e6) + 'M';
+  if (x >= 1000) return f(x / 1000) + 'K';
+  return String(Math.round(x));
+}
+function mmss(ms: number): string {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+const placeText = (place: number, tie: number) => (tie > 1 ? `${place}–${place + tie - 1}` : String(place));
+
+/** Short-lived notices over the page (outside #app, so re-renders don't drop them). */
+function toast(text: string, kind: '' | 'good' | 'warn' | 'big' = '') {
+  let box = document.getElementById('toasts');
+  if (!box) { box = document.createElement('div'); box.id = 'toasts'; box.setAttribute('aria-live', 'polite'); document.body.appendChild(box); }
+  while (box.children.length >= 3) box.firstElementChild!.remove();
+  const el = document.createElement('div');
+  el.className = `mtoast ${kind}`;
+  el.innerHTML = text;
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 400); }, kind === 'big' ? 5500 : 3800);
+}
+
+/** Deal the hero's next MTT hand; false (and a waiting screen) when the table can't deal yet. */
+function mttDeal(): boolean {
+  const sess = S.mtt!;
+  if (sess.heroDone() || sess.mtt.isOver()) { S.mttWait = false; S.mttResult = true; render(); return false; }
+  if (!sess.canStartHeroHand()) { S.mttWait = true; render(); return false; }
+  S.mttWait = false;
+  const cur = sess.startHeroHand();
+  S.hand = cur.hand;
+  S.heroSeat = cur.heroSeat;
+  S.names = cur.names.slice();
+  S.slots = cur.slots.slice();
+  S.ghosts = cur.emptySlots.map(slot => ({ slot, name: 'Trống', text: '', empty: true }));
+  S.mttHandMs = 0;
+  return true;
+}
+
+/** The hero's MTT hand is over: apply it to the tournament, store it in the 10-hand ring, save the session. */
+function mttHandEnd(h: Hand) {
+  const sess = S.mtt!;
+  const cur = sess.cur!;
+  const out = cur.seatMap.filter((_, seat) => h.stacks[seat] === 0);
+  const ev = sess.finishHeroHand(S.mttHandMs);
+  if (out.length) {
+    S.resultText += ' · Loại: ' + out.map(pid => {
+      const p = sess.mtt.players[pid];
+      return `${p.name}${p.place !== null ? ` (hạng ${placeText(p.place, p.tie)})` : ''}`;
+    }).join(', ');
+  }
+  if (S.rec) {
+    S.rec.actions = decisionsOf(h);
+    S.rec.heroNet = h.result!.net[S.heroSeat];
+    S.rec.resultText = S.resultText;
+    recordMttHand(S.rec, cur.ctx);
+    S.mttList = loadMttRecent();
+  }
+  sess.save();
+  S.mttSavedAt = performance.now();
+  mttEvents(ev, false);
+}
+
+/** Notices for tournament events (moves of the hero, redraws, bubble, money, levels; one quiet line for busts). */
+function mttEvents(ev: MttEvent[], fromClock: boolean) {
+  const sess = S.mtt;
+  if (!sess || !ev.length) return;
+  const m = sess.mtt;
+  const me = m.hero;
+  let moved: Extract<MttEvent, { type: 'move' }> | null = null;
+  let redraw = 0, final = false, heroBust = false, rerender = false;
+  const busts: Extract<MttEvent, { type: 'bust' }>[] = [];
+  for (const e of ev) {
+    if (e.type === 'level') toast(`Level <b>${e.level + 1}</b>: blinds <b>${fmtKM(e.info.sb)}/${fmtKM(e.info.bb)}</b>, ante ${fmtKM(e.info.ante)}`);
+    else if (e.type === 'bust') { if (e.player === 0) heroBust = true; else busts.push(e); }
+    else if (e.type === 'move' && e.player === 0) moved = e;
+    else if (e.type === 'redraw') redraw = e.tables;
+    else if (e.type === 'final') final = true;
+    else if (e.type === 'handForHand') { rerender = true; if (e.on) toast('<b>Bong bóng!</b> Chơi hand-for-hand: mỗi bàn chơi một ván rồi chờ các bàn khác.', 'warn'); }
+    else if (e.type === 'itm') toast(me.place === null ? '<b>Bạn đã vào tiền!</b> 15 người còn lại đều có thưởng.' : 'Bong bóng vỡ: 15 người còn lại đã vào tiền.', 'good');
+    else if (e.type === 'over') rerender = true;
+  }
+  if (busts.length && fromClock) {
+    const b = busts[busts.length - 1];
+    S.mttTicker = `${escapeHTML(m.players[b.player].name)} bị loại · hạng ${placeText(b.place, b.tie)}${busts.length > 1 ? ` (+${busts.length - 1} người)` : ''}`;
+  }
+  if (me.place === null && me.table !== null) {
+    const seat = (me.seat ?? 0) + 1;
+    if (final) toast(`<b>Bàn chung kết!</b> Bốc thăm lại chỗ ngồi: bạn ở ghế ${seat}.`, 'big');
+    else if (redraw) toast(`Còn ${redraw} bàn: bốc thăm lại chỗ ngồi. Bạn sang <b>bàn ${me.table + 1}, ghế ${seat}</b>.`, 'big');
+    else if (moved) toast(`Bạn được chuyển sang <b>bàn ${moved.to + 1}, ghế ${moved.seat + 1}</b>${moved.reason === 'break' ? ' (bàn cũ giải tán)' : ' (cân bằng bàn)'}.`, 'big');
+  }
+  // the hero's place came in with the clock (busted in a hand-for-hand round the other tables just finished)
+  if (heroBust && fromClock) { S.mttResult = true; sess.save(); rerender = true; }
+  if (rerender && fromClock) render();
+}
+
+function mttRunning(): boolean { return !!S.mtt && !S.mtt.heroDone() && !S.mtt.mtt.isOver(); }
+
+function newMtt() {
+  if (mttRunning() && !window.confirm('Bạn đang chơi dở một giải 100 người. Bỏ giải đó và bắt đầu giải mới?')) return;
+  clearTimeout(S.timer);
+  clearTimeout(S.autoTimer);
+  if (S.mode !== 'mtt') leavePlay();
+  setTourKind('mtt');
+  delete S.saved.mtt;
+  MttSession.clearSave();
+  if (S.mode === 'mtt') S.model?.dispose();
+  S.model = null;
+  S.mtt = MttSession.create({ rng, mode: S.set.tourBots ?? 'random' });
+  S.mtt.save();
+  S.mttSavedAt = performance.now();
+  Object.assign(S, { mttHistory: [], mttTicker: '', mttFF: null, mttResult: false, mttWait: false, mttLobby: null });
+  S.mode = 'mtt';
+  S.modal = null;
+  S.hand = null;
+  S.handOver = false;
+  S.lastFeedback = null;
+  S.fbHand = null;
+  nextHand();
+}
+
+function enterMtt() {
+  if (S.mode === 'mtt') return;
+  leavePlay();
+  setTourKind('mtt');
+  S.modal = null;
+  if (S.mtt && resumePlay('mtt')) return;
+  delete S.saved.mtt;
+  S.mode = 'mtt';
+  Object.assign(S, { hand: null, handOver: false, lastFeedback: null, fbHand: null, mttWait: false, mttLobby: null, waitingHero: false });
+  if (!S.mtt) {
+    S.mtt = MttSession.restore(rng); // a session saved between hands (null: show the intro)
+    if (S.mtt) { S.mttHistory = []; S.mttTicker = ''; S.mttFF = null; }
+  }
+  if (!S.mtt) { render(); return; }
+  if (S.mtt.heroDone() || S.mtt.heroResolving()) { S.mttResult = S.mtt.heroDone(); render(); return; }
+  nextHand();
+}
+
+/** Play the rest of the tournament after the hero is out, in small batches (progress bar), then standings. */
+async function mttFastForward() {
+  const sess = S.mtt;
+  if (!sess || !sess.heroDone() || S.mttFF) return;
+  S.mttFF = { alive0: sess.mtt.aliveCount(), alive: sess.mtt.aliveCount() };
+  render();
+  while (!sess.mtt.isOver()) {
+    if (S.mtt !== sess) return; // a new tournament was started meanwhile
+    let r;
+    try { r = sess.fastForwardStep(60); } catch (e) { console.error(e); break; }
+    S.mttFF = { alive0: S.mttFF?.alive0 ?? r.alive, alive: r.alive };
+    const bar = document.querySelector<HTMLElement>('.ffbar i');
+    if (bar && S.mode === 'mtt') {
+      bar.style.width = `${Math.round(mttFFPct() * 100)}%`;
+      const t = document.querySelector('.ffnote');
+      if (t) t.textContent = `Còn ${r.alive} người…`;
+    }
+    await new Promise(res => setTimeout(res, 16));
+  }
+  if (S.mtt !== sess) return;
+  MttSession.clearSave();
+  S.mttFF = null;
+  S.mttResult = true;
+  if (S.mode === 'mtt') render();
+}
+/** Blinds tab: bring the current level into view. */
+function scrollLevel() {
+  const row = document.getElementById('lv-cur');
+  const sheet = row?.closest('.sheet');
+  if (row && sheet) sheet.scrollTop = Math.max(0, row.offsetTop - sheet.clientHeight / 2);
+}
+function mttFFPct(): number {
+  const f = S.mttFF;
+  return f ? Math.min(1, (f.alive0 - f.alive) / Math.max(1, f.alive0 - 1)) : 0;
+}
+
+/** Final table / 100-player picker at the top of the Giải đấu tab. */
+function tourPickerHTML(): string {
+  const live = mttRunning() ? '<i class="seg-dot"></i>' : '';
+  return `<div class="seg tour-kind"><button data-act="kind-ft" class="${S.mode === 'tour' ? 'on' : ''}">Final table</button><button data-act="kind-mtt" class="${S.mode === 'mtt' ? 'on' : ''}">Giải 100 người${live}</button></div>`;
+}
+
+function mttIntroHTML(): string {
+  return `<div class="panel mtt-intro"><h3>Giải 100 người</h3>
+    <ul>
+      <li>Bạn và 99 bot, bàn 6 người, stack đầu <b>200.000</b> (200bb), BB ante.</li>
+      <li>Blinds tăng mỗi <b>2 phút</b> thời gian thật. Đồng hồ dừng khi bạn rời app, tắt màn hình hay sang tab khác.</li>
+      <li>15 người có thưởng (quỹ ${money(1000)}). Hand-for-hand ở bong bóng, bốc thăm lại chỗ khi còn 2 bàn và ở bàn chung kết.</li>
+      <li>Chỉ bàn của bạn được chơi thật; các bàn khác chạy mô phỏng. Trainer dùng ICM toàn giải.</li>
+      <li>Kiểu của bot bị ẩn, lộ ra khi giải kết thúc. Chỉ lưu 10 ván gần nhất của bạn (tab Xem lại), không tính vào lịch sử và thống kê chung.</li>
+    </ul>
+    <button class="btn primary" data-act="mtt-start">Bắt đầu giải</button></div>`;
+}
+
+/** Info bar + bubble banner + bust ticker (refreshed in place by the clock). */
+function mttHeadHTML(): string {
+  const sess = S.mtt!;
+  const m = sess.mtt;
+  const L = m.levelInfo, N = m.nextLevelInfo;
+  const me = m.hero;
+  const alive = m.aliveCount();
+  const rank = me.place ?? m.rankOf(0);
+  const tables = m.tables.length;
+  const avgBB = m.avgStack() / L.bb;
+  const reason = sess.waitReason();
+  const heroT = sess.heroTable();
+  const waitH4h = !!heroT && m.isWaiting(heroT.id);
+  let banner = '';
+  if (m.h4h && me.place === null) banner = `<div class="mtt-banner warn"><b>Bong bóng · Hand-for-hand</b>${waitH4h || reason === 'resolving' ? ' · Đang chờ các bàn khác…' : ''}</div>`;
+  else if (S.mttWait && (reason === 'rebalance' || reason === 'short')) banner = '<div class="mtt-banner">Đang xếp lại bàn…</div>';
+  return `<div class="infobar mtt" data-act="mtt-lobby">
+      <span><b>L${m.level + 1}</b> · <b>${fmtKM(L.sb)}/${fmtKM(L.bb)}</b> ante ${fmtKM(L.ante)}</span>
+      <span class="clk">⏱ <b>${mmss(m.levelRemainingMs)}</b> → ${fmtKM(N.sb)}/${fmtKM(N.bb)}</span>
+      <span>${me.place === null ? `Hạng <b>${rank}</b>/${alive}` : `Về hạng <b>${placeText(me.place, me.tie)}</b>`}</span>
+      <span>TB <b>${avgBB >= 100 ? avgBB.toFixed(0) : avgBB.toFixed(1)}bb</b></span>
+      <span>${tables > 1 ? `<b>${tables}</b> bàn` : '<b>Bàn chung kết</b>'}</span>
+      <span>${m.itm ? '<b class="pos">Đã vào tiền</b>' : `Còn <b>${m.toMoney()}</b> tới tiền`}</span>
+      <button class="mini-btn" data-act="mtt-lobby">Sảnh ▸</button>
+    </div>${banner}${S.mttTicker ? `<div class="mtt-ticker">${S.mttTicker}</div>` : ''}`;
+}
+
+function mttMainHTML(): string {
+  const sess = S.mtt;
+  if (!sess) return mttIntroHTML();
+  const h = S.hand;
+  const tbl = h ? tableHTML(h, liveView()) : `<div class="mtt-wait">${sess.heroDone() ? 'Bạn đã bị loại khỏi giải.' : 'Đang chờ bàn của bạn chia bài…'}</div>`;
+  return `<div id="mtt-head">${mttHeadHTML()}</div>${tbl}${actionsHTML()}`;
+}
+
+/** Waiting line in the action bar when the hero's table can't deal. */
+function mttWaitText(): string {
+  const r = S.mtt!.waitReason();
+  if (r === 'h4h') return 'Hand-for-hand: đang chờ các bàn khác chơi xong ván này…';
+  if (r === 'resolving') return 'Bạn hết chip. Đang chờ các bàn khác chơi xong vòng hand-for-hand để xếp hạng…';
+  if (r === 'short') return 'Bàn của bạn đang chờ thêm người được chuyển tới…';
+  return 'Đang xếp lại bàn…';
+}
+
+function mttActionsHTML(): string | null {
+  const sess = S.mtt;
+  if (!sess) return '';
+  if (S.solving && S.hand && !S.handOver) return null; // the normal "solving" line
+  if (S.hand && !S.handOver) return null; // the normal action bar
+  if (sess.heroDone()) return `<div class="actions"><button class="btn primary" data-act="mtt-result">Xem kết quả</button></div>`;
+  if (sess.heroResolving() || S.mttWait) return `<div class="actions"><div class="waiting">${mttWaitText()}</div></div>`;
+  return `<div class="actions"><button class="btn primary" data-act="next-hand">Ván tiếp →${S.set.autoNext ? `<small>tự sang sau ${S.set.autoNext} giây</small>` : ''}</button></div>`;
+}
+
+function mttLobbyHTML(): string {
+  const tab = S.mttLobby ?? 'rank';
+  const b = (k: string, l: string) => `<button data-act="mtt-ltab" data-tab="${k}" class="${tab === k ? 'on' : ''}">${l}</button>`;
+  return `<div class="modal-bg" data-act="mtt-lobby-close"><div class="modal sheet mtt-lobby" data-stop="1">
+    <div class="lobby-top"><h2>Sảnh giải</h2><button class="icon-btn" data-act="mtt-lobby-close" aria-label="Đóng">✕</button></div>
+    <div class="seg">${b('rank', 'Xếp hạng')}${b('pay', 'Giải thưởng')}${b('blinds', 'Blinds')}</div>
+    <div id="mtt-lobby-body">${mttLobbyBody()}</div>
+    ${mttRunning() ? '<button class="btn ghost" data-act="mtt-new">Bỏ giải này, bắt đầu giải mới</button>' : ''}
+  </div></div>`;
+}
+
+function mttLobbyBody(): string {
+  const sess = S.mtt!;
+  const m = sess.mtt;
+  const L = m.levelInfo;
+  const alive = m.aliveCount();
+  const head = `<div class="note lobby-sum">Level <b>${m.level + 1}</b> · ${fmtKM(L.sb)}/${fmtKM(L.bb)} ante ${fmtKM(L.ante)} · còn ${mmss(m.levelRemainingMs)} · <b>${alive}</b>/${m.entries} người · ${m.tables.length} bàn · TB ${fmtKM(m.avgStack())} · quỹ ${money(m.prizePool)}</div>`;
+  const tab = S.mttLobby ?? 'rank';
+  if (tab === 'rank') {
+    const rows = m.chipRanking().map((p, i) => `<tr class="${p.id === 0 ? 'me' : ''}"><td class="num">${i + 1}</td><td>${escapeHTML(p.name)}</td><td class="num">${fmtKM(p.stack)}</td><td class="num">${(p.stack / L.bb).toFixed(p.stack / L.bb >= 100 ? 0 : 1)}</td><td class="num">${p.table !== null ? p.table + 1 : '–'}</td></tr>`).join('');
+    const out = m.players.filter(p => p.place !== null).length;
+    return `${head}<table class="stt lobby-t"><thead><tr><th class="num">#</th><th>Người chơi</th><th class="num">Stack</th><th class="num">bb</th><th class="num">Bàn</th></tr></thead><tbody>${rows}</tbody></table>
+      ${out ? `<div class="note">${out} người đã bị loại.</div>` : ''}`;
+  }
+  if (tab === 'pay') {
+    const rows = m.payouts.map((f, i) => {
+      const place = i + 1;
+      const who = m.players.filter(p => p.place !== null && p.place <= place && place < p.place + p.tie);
+      return `<tr class="${who.some(p => p.id === 0) ? 'me' : ''}"><td class="num">${place}</td><td class="num">${(f * 100).toFixed(1)}%</td><td class="num">${money(f * m.prizePool)}</td><td>${who.map(p => escapeHTML(p.name) + (p.tie > 1 ? ' (chia)' : '')).join(', ')}</td></tr>`;
+    }).join('');
+    return `${head}<table class="stt lobby-t"><thead><tr><th class="num">Hạng</th><th class="num">%</th><th class="num">Thưởng</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="note">${m.itm ? 'Đã vào tiền.' : `Còn ${m.toMoney()} người bị loại nữa là vào tiền.`} Đồng hạng (hand-for-hand) chia đều tiền của các hạng đó.</div>`;
+  }
+  const n = Math.max(30, m.level + 6);
+  const rows = Array.from({ length: n }, (_, i) => {
+    const x = mttLevelAt(i);
+    return `<tr class="${i === m.level ? 'me' : ''}"${i === m.level ? ' id="lv-cur"' : ''}><td class="num">${i + 1}</td><td class="num">${fmtKM(x.sb)}/${fmtKM(x.bb)}</td><td class="num">${fmtKM(x.ante)}</td><td class="num">${mmss(i * m.levelMs)}</td></tr>`;
+  }).join('');
+  return `${head}<table class="stt lobby-t"><thead><tr><th class="num">Level</th><th class="num">Blinds</th><th class="num">Ante</th><th class="num">Bắt đầu</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="note">Mỗi level ${mmss(m.levelMs)} thời gian thật (đồng hồ dừng khi bạn rời app). Level mới áp dụng từ ván chia sau đó.</div>`;
+}
+
+function mttResultHTML(): string {
+  const sess = S.mtt!;
+  const m = sess.mtt;
+  const me = m.hero;
+  const over = m.isOver();
+  const ff = S.mttFF;
+  let title = '', big = '';
+  if (me.place === 1) { title = 'Vô địch!'; big = money(me.prize); }
+  else if (me.place !== null) {
+    title = me.tie > 1 ? `Hạng ${placeText(me.place, me.tie)}, chia đều` : `Bạn về hạng ${me.place}`;
+    big = money(me.prize);
+  }
+  const st = sess.stats, sb = sess.statsBB;
+  const graded = st.graded + sb.graded, mistakes = st.mistakes + sb.mistakes;
+  const lossTxt = [st.evLoss > 0.005 ? money(st.evLoss) : '', sb.evLoss > 0.005 ? `${sb.evLoss.toFixed(1)}bb` : ''].filter(Boolean).join(' + ') || money(0);
+  let body = `<div class="note">Sau ${sess.heroHands} ván của bạn · level ${m.level + 1}. Trainer: ${graded} quyết định được chấm, ${mistakes} lỗi, EV mất ${lossTxt}.</div>`;
+  if (ff) {
+    body += `<div class="ffbar"><i style="width:${Math.round(mttFFPct() * 100)}%"></i></div><div class="note ffnote">Còn ${ff.alive} người…</div>`;
+  }
+  if (over) {
+    const top = sess.standings(m.paidPlaces);
+    const winner = top.find(p => p.place === 1);
+    body += `<div class="note">Vô địch: <b>${escapeHTML(winner?.name ?? '?')}</b>${winner?.id === 0 ? ' (bạn)' : ''}</div>
+      <table class="stt lobby-t"><thead><tr><th class="num">Hạng</th><th>Người chơi</th><th class="num">Thưởng</th></tr></thead><tbody>${top.map(p => `<tr class="${p.id === 0 ? 'me' : ''}"><td class="num">${placeText(p.place!, p.tie)}</td><td>${escapeHTML(p.name)}</td><td class="num">${money(p.prize)}</td></tr>`).join('')}</tbody></table>`;
+    const rev = sess.revealList();
+    if (rev.length) {
+      body += `<h3 class="rev-h">Kiểu của các bot từng ngồi cùng bàn bạn</h3><div class="reveal">${rev.map(x => `<div><span>${escapeHTML(x.name)}</span><span class="ptag" style="--pc:${PROFILE_INFO[x.profile].color}">${PROFILE_INFO[x.profile].name}</span><small>${x.hands} ván</small></div>`).join('')}</div>`;
+    }
+  }
+  const buttons = over
+    ? `<button class="btn primary" data-act="mtt-new">Giải mới</button><button class="btn" data-act="modal-review">Xem lại các ván</button>`
+    : `<button class="btn primary" data-act="mtt-ff" ${ff ? 'disabled' : ''}>Tua nhanh tới hết giải</button><button class="btn" data-act="mtt-new" ${ff ? 'disabled' : ''}>Giải mới</button>`;
+  return `<div class="modal-bg"><div class="modal mtt-result"><h2>${title}</h2>${big ? `<div class="big">${big}</div>` : ''}${body}<div class="row">${buttons}</div></div></div>`;
+}
+
+// The tournament clock: real elapsed time while the MTT is on screen (paused when hidden or in another mode).
+const MTT_PULSE_MS = 250;
+/** longest step the clock may take at once (a late timer after sleep or a busy thread must not jump) */
+const MTT_MAX_STEP_MS = 1000;
+let mttLast = 0;
+function mttPulse() {
+  const now = performance.now();
+  const dt = mttLast ? Math.min(MTT_MAX_STEP_MS, Math.max(0, now - mttLast)) : 0;
+  mttLast = now;
+  const sess = S.mtt;
+  if (!sess || S.mode !== 'mtt' || document.hidden || S.mttFF || sess.heroDone() || sess.mtt.isOver()) return;
+  if (S.hand && !S.handOver && sess.cur) S.mttHandMs += dt;
+  const ev = sess.tick(dt);
+  if (ev.length) mttEvents(ev, true);
+  if (S.mode !== 'mtt' || S.mtt !== sess) return;
+  if (S.mttWait && !sess.cur && sess.canStartHeroHand()) { nextHand(); return; }
+  if (!sess.cur && now - S.mttSavedAt > 10000) { sess.save(); S.mttSavedAt = now; }
+  const head = document.getElementById('mtt-head');
+  if (head) head.innerHTML = mttHeadHTML();
+  const wait = app.querySelector('.main > .actions .waiting');
+  if (wait && S.mttWait) wait.textContent = mttWaitText();
+  const lb = document.getElementById('mtt-lobby-body');
+  if (lb && Math.floor(now / 1000) !== Math.floor((now - dt) / 1000)) {
+    const sheet = lb.closest('.sheet');
+    const top = sheet?.scrollTop ?? 0;
+    lb.innerHTML = mttLobbyBody();
+    if (sheet) sheet.scrollTop = top;
+  }
+}
+setInterval(mttPulse, MTT_PULSE_MS);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) S.mtt?.save(); // between hands only (a hand in progress is never saved)
+  mttLast = performance.now();
+});
+window.addEventListener('pagehide', () => { S.mtt?.save(); });
 
 function defaultRaise(h: Hand): number {
   const L = h.legal();
@@ -787,8 +1199,11 @@ function render() {
     if (S.mode === 'cash' && (S.cashSetup || !S.cash)) {
       main = cashSetupHTML();
       side = statsHTML();
+    } else if (S.mode === 'mtt') {
+      main = tourPickerHTML() + mttMainHTML();
+      side = S.mtt ? `${trainerHTML()}${logHTML()}` : '';
     } else {
-      main = `${infoBar()}${h ? tableHTML(h, liveView()) : ''}${actionsHTML()}`;
+      main = `${S.mode === 'tour' ? tourPickerHTML() : ''}${infoBar()}${h ? tableHTML(h, liveView()) : ''}${actionsHTML()}`;
       side = `${trainerHTML()}${S.mode === 'cash' ? cashSessionHTML() + logHTML() : S.mode === 'tour' ? logHTML() : drillConfigHTML()}`;
     }
   }
@@ -798,20 +1213,23 @@ function render() {
       <div class="topbar">
         <div class="brand">GTO Trainer<small>NLH 6-max</small></div>
         <div class="tabs">
-          <button data-act="mode-tour" class="${S.mode === 'tour' ? 'on' : ''}">Giải đấu</button>
+          <button data-act="mode-tour" class="${S.mode === 'tour' || S.mode === 'mtt' ? 'on' : ''}">Giải đấu</button>
           <button data-act="mode-cash" class="${S.mode === 'cash' ? 'on' : ''}">Cash</button>
           <button data-act="mode-drill" class="${S.mode === 'drill' ? 'on' : ''}">Luyện</button>
           <button data-act="mode-review" class="${S.mode === 'review' ? 'on' : ''}">Xem lại</button>
           <button data-act="mode-pvp" class="${S.mode === 'pvp' ? 'on' : ''}">Bạn bè${pvpBadge() && S.mode !== 'pvp' ? '<i class="tab-dot"></i>' : ''}</button>
         </div>
+        ${S.mode === 'tour' || S.mode === 'mtt' ? tourPickerHTML() : ''}
         <button class="icon-btn" data-act="settings" aria-label="Cài đặt" title="Cài đặt">⚙</button>
       </div>
-      <div class="main">${main}</div>
+      <div class="main${S.mode === 'mtt' ? ' mtt' : ''}">${main}</div>
       <div class="side">${side}</div>
     </div>
     ${S.settingsOpen ? settingsHTML() : ''}
     ${S.modal ? `<div class="modal-bg"><div class="modal"><h2>${S.modal.title}</h2><div class="big">${S.modal.big}</div><div class="note">${S.modal.text}</div>
       <button class="btn primary" data-act="new-tour">Giải mới</button><button class="btn" data-act="modal-review">Xem lại các ván</button></div></div>` : ''}
+    ${S.mode === 'mtt' && S.mtt && S.mttLobby ? mttLobbyHTML() : ''}
+    ${S.mode === 'mtt' && S.mtt && S.mttResult ? mttResultHTML() : ''}
   `;
   document.body.classList.toggle('two-color', !S.set.fourColor);
   syncDock();
@@ -829,7 +1247,7 @@ function render() {
   }
 }
 
-interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
+interface TableView { names: string[]; slots: number[]; ghosts: { slot: number; name: string; text: string; empty?: boolean }[]; heroSeat: number; revealAll: boolean; resultText: string; badges?: string[] }
 /** Tour/cash: once a hand the hero was dealt into is over, flip every bot's cards (folded ones too) so the hero can study their lines. */
 function revealBotsNow(): boolean {
   const h = S.hand;
@@ -933,6 +1351,10 @@ function tableHTML(h: Hand, v: TableView): string {
   }
   for (const g of v.ghosts) {
     const slot = SLOTS[g.slot];
+    if (g.empty) { // MTT: a physical seat nobody sits in
+      seats.push(`<div class="seat ghost vacant" style="left:${slot.x}%;top:${slot.y}%"><div class="plate"><div class="nm">${g.name}</div></div></div>`);
+      continue;
+    }
     seats.push(`<div class="seat ghost" style="left:${slot.x}%;top:${slot.y}%"><div class="cards"></div><div class="plate"><div class="nm">${g.name}</div><div class="stk">${g.text}</div></div></div>`);
   }
   const board = h.board.map((c, i) => cardHTML(c, `${dealCls(c)} b${i}`)).join('');
@@ -949,6 +1371,7 @@ function tableHTML(h: Hand, v: TableView): string {
 }
 
 function actionsHTML(): string {
+  if (S.mode === 'mtt') { const x = mttActionsHTML(); if (x !== null) return x; }
   const h = S.hand;
   if (!h) return '';
   if (S.mode === 'drill') {
@@ -1173,17 +1596,31 @@ function trainerHTML(): string {
       ${adviceHTML(fb.advice, fb.advice.handClass, false)}
     </div>` : `<div class="empty">Chưa có quyết định nào. Mỗi lần bạn hành động, trainer sẽ chấm ở đây.</div>`;
   const cashView = S.mode === 'cash' || isCashDrill();
-  const st = cashView ? S.statsBB : S.stats;
-  const hist = S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.basis ? 'Khai thác chuẩn' : f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
+  const mttView = S.mode === 'mtt' && !!S.mtt;
+  const st = mttView ? sumStats(S.mtt!.stats, S.mtt!.statsBB) : cashView ? S.statsBB : S.stats;
+  const hist = (mttView ? S.mttHistory : S.history.filter(f => (unitOf(f.advice) === 'bb') === cashView)).slice(0, 25).map(f => `<div class="it"><span class="g ${f.grade}"></span><span>#${f.handNo} ${f.position} ${f.handName}: ${f.chosen}</span><span class="x">${f.grade === 'info' ? 'ước lượng' : f.evLoss > 0.005 ? '-' + fmtLoss(f.evLoss, unitOf(f.advice)) : f.grade === 'good' ? (f.basis ? 'Khai thác chuẩn' : f.advice.exact ? 'Chuẩn GTO' : 'Khớp solver') : GRADE_TEXT[f.grade]}</span></div>`).join('');
   return `<div class="panel"><h3><span class="grow">Trainer</span></h3>
     <div style="display:grid;gap:10px">${hint}${fbHTML}${faqHTML()}</div></div>
     <div class="panel"><h3>Phiên luyện</h3>
-      <div class="stats"><div><b>${st.graded}</b><span>Đã chấm</span></div><div><b>${st.graded ? Math.round(st.good / st.graded * 100) : 0}%</b><span>Chuẩn</span></div><div><b>${st.mistakes}</b><span>Lỗi</span></div><div><b>${cashView ? st.evLoss.toFixed(1) + 'bb' : money(st.evLoss)}</b><span>EV mất</span></div></div>
+      <div class="stats"><div><b>${st.graded}</b><span>Đã chấm</span></div><div><b>${st.graded ? Math.round(st.good / st.graded * 100) : 0}%</b><span>Chuẩn</span></div><div><b>${st.mistakes}</b><span>Lỗi</span></div><div><b>${mttView ? mttLossText() : cashView ? st.evLoss.toFixed(1) + 'bb' : money(st.evLoss)}</b><span>EV mất</span></div></div>
       ${hist ? `<div class="history" style="margin-top:10px">${hist}</div>` : ''}
-      <div class="note" style="margin-top:8px">${cashView
+      <div class="note" style="margin-top:8px">${mttView
+        ? `Giải 100 người: chấm theo ICM toàn giải (stack mọi bàn khác, các giải thưởng còn lại trên quỹ ${money(1000)}); spot preflop sâu trên 50bb chấm theo bb. Kết quả chỉ tính cho giải này, không vào thống kê chung.`
+        : cashView
         ? 'Cash: chấm preflop theo solver 6-max (open, 3bet, 4bet, 5bet) và turn/river khi pot còn 2 người, EV tính bằng bb. Gợi ý khai thác không bị trừ điểm.'
         : `Chấm điểm các tình huống có solver: preflop (push/fold ≤15bb, mở và đối mặt open-raise 15–50bb, đối mặt 3bet all-in) và turn/river khi pot còn 2 người. Tình huống khác hiển thị gợi ý ước lượng. EV tính theo $ trên quỹ thưởng ${money(PRIZE_POOL)}.`}</div>
     </div>`;
+}
+
+function sumStats(a: SessionStats, b: SessionStats): SessionStats {
+  return { graded: a.graded + b.graded, good: a.good + b.good, mistakes: a.mistakes + b.mistakes, evLoss: a.evLoss + b.evLoss };
+}
+/** MTT EV lost: $ (ICM spots) and bb (deep spots) side by side */
+function mttLossText(): string {
+  const a = S.mtt!.stats.evLoss, b = S.mtt!.statsBB.evLoss;
+  if (b < 0.05) return money(a);
+  if (a < 0.005) return b.toFixed(1) + 'bb';
+  return `${money(a)}<small>+${b.toFixed(1)}bb</small>`;
 }
 
 function logHTML(): string {
@@ -1468,6 +1905,14 @@ app.addEventListener('click', e => {
     case 'next-hand': nextHand(); break;
     case 'new-tour': newTournament(); break;
     case 'mode-tour': if (S.modal && S.mode === 'tour') newTournament(); else enterTour(); break;
+    case 'kind-ft': enterFinalTable(); break;
+    case 'kind-mtt': enterMtt(); break;
+    case 'mtt-start': case 'mtt-new': newMtt(); break;
+    case 'mtt-lobby': if (S.mtt) { S.mttLobby = S.mttLobby ?? 'rank'; render(); if (S.mttLobby === 'blinds') scrollLevel(); } break;
+    case 'mtt-lobby-close': S.mttLobby = null; render(); break;
+    case 'mtt-ltab': S.mttLobby = (el.dataset.tab as typeof S.mttLobby) ?? 'rank'; render(); if (S.mttLobby === 'blinds') scrollLevel(); break;
+    case 'mtt-result': S.mttResult = true; render(); break;
+    case 'mtt-ff': mttFastForward(); break;
     case 'mode-drill': enterDrill(); break;
     case 'mode-review': enterReview(); break;
     case 'mode-pvp': enterPvp(); break;
@@ -1476,7 +1921,7 @@ app.addEventListener('click', e => {
     case 'cash-resume': S.cashSetup = false; if (!resumePlay('cash')) nextHand(); break;
     case 'cash-new': leavePlay(); S.cashSetup = true; S.mode = 'cash'; render(); break;
     case 'cash-sim': runCashSim(); break;
-    case 'modal-review': S.modal = null; enterReview(); break;
+    case 'modal-review': S.modal = null; S.mttResult = false; enterReview(); break;
     case 'review-open': S.reviewId = Number(el.dataset.id); S.reviewMtt = false; S.reviewStep = 0; render(); break;
     case 'review-jump': S.reviewId = Number(el.dataset.id); S.reviewMtt = false; S.reviewStep = Number(el.dataset.step); render(); break;
     case 'review-open-mtt': S.reviewId = Number(el.dataset.id); S.reviewMtt = true; S.reviewStep = 0; render(); break;
@@ -1553,7 +1998,7 @@ document.addEventListener('keydown', e => {
   const L = S.hand.legal();
   if (e.key === 'f' && L.canFold) heroAct({ type: 'fold' });
   else if (e.key === 'c') heroAct({ type: L.canCheck ? 'check' : 'call' });
-  else if (e.key === 'r' && L.canRaise && S.mode === 'tour') heroAct({ type: 'raise', to: S.raiseTo });
+  else if (e.key === 'r' && L.canRaise && (S.mode === 'tour' || S.mode === 'mtt')) heroAct({ type: 'raise', to: S.raiseTo });
 });
 
 if (import.meta.env.MODE === 'pwa' && 'serviceWorker' in navigator && location.protocol.startsWith('http') && window.top === window) {
@@ -1574,5 +2019,6 @@ initPvp({
   isActive: () => S.mode === 'pvp',
   cash: cashPort,
 });
-newTournament();
+// the Giải đấu tab opens the tournament played last (the 100-player one resumes from its save)
+if (S.tourKind === 'mtt') { S.mode = 'review'; enterMtt(); } else newTournament();
 if (pvpLinkCode()) enterPvp(); // opened from an invite link (?room=CODE)

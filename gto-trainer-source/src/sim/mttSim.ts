@@ -294,6 +294,15 @@ const HERO_WINDOW = 10;
 
 interface TableClock { next: number; speed: number; waiting: boolean }
 
+/** Saved pace of a runner (see `MttRunner.paceState`). */
+export interface MttRunnerPace {
+  heroDur: number[];
+  clocks: ({ id: number } & TableClock)[];
+  simHands: number;
+  itmAtMs: number | null;
+  endAtMs: number | null;
+}
+
 export class MttRunner {
   readonly mtt: Mtt;
   readonly profiles: Profile[];
@@ -328,6 +337,30 @@ export class MttRunner {
     if (!this.heroDur.length) return SIM_DEFAULT_HAND_MS;
     const avg = this.heroDur.reduce((a, b) => a + b, 0) / this.heroDur.length;
     return Math.min(SIM_MAX_HAND_MS, Math.max(SIM_MIN_HAND_MS, avg));
+  }
+
+  /** Pace state for saving a session between hands (plain JSON). */
+  paceState(): MttRunnerPace {
+    return {
+      heroDur: this.heroDur.slice(),
+      clocks: [...this.clocks].map(([id, c]) => ({ id, next: c.next, speed: c.speed, waiting: c.waiting })),
+      simHands: this.simHands, itmAtMs: this.itmAtMs, endAtMs: this.endAtMs,
+    };
+  }
+
+  /** Restore what `paceState()` returned (bad / missing fields fall back to a fresh pace). */
+  restorePace(p: Partial<MttRunnerPace> | null | undefined): void {
+    if (!p) return;
+    if (Array.isArray(p.heroDur)) this.heroDur = p.heroDur.filter(x => typeof x === 'number' && x > 0).slice(-HERO_WINDOW);
+    this.clocks.clear();
+    if (Array.isArray(p.clocks)) {
+      for (const c of p.clocks) {
+        if (c && typeof c.id === 'number' && typeof c.next === 'number' && typeof c.speed === 'number') this.clocks.set(c.id, { next: c.next, speed: c.speed, waiting: !!c.waiting });
+      }
+    }
+    if (typeof p.simHands === 'number') this.simHands = p.simHands;
+    this.itmAtMs = typeof p.itmAtMs === 'number' ? p.itmAtMs : null;
+    this.endAtMs = typeof p.endAtMs === 'number' ? p.endAtMs : null;
   }
 
   private isHeroTable(id: number): boolean {

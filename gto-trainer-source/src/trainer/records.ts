@@ -52,7 +52,8 @@ export interface HandRecord {
   actions: { seat: number; type: string; to?: number }[];
   names: string[];
   slots: number[];
-  ghosts: { slot: number; name: string; text: string }[];
+  /** seats drawn without a player: busted (final table) or empty physical seats (`empty`, MTT) */
+  ghosts: { slot: number; name: string; text: string; empty?: boolean }[];
   heroSeat: number;
   heroNet: number;
   resultText: string;
