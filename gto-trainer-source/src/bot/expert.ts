@@ -180,7 +180,7 @@ export const NEUTRAL_VIEW: ExpertView = { gear: 0, fold: 0, aggr: 0, loose: 0, s
 export function expertPreflop(h: Hand, seat: number, hc: number, view: ExpertView | null, gtoFor: (c: number) => Advice): Advice {
   const v = view ?? NEUTRAL_VIEW;
   const facing = h.log.some(a => a.street === 0 && a.seat !== seat && (a.type === 'raise' || a.type === 'bet'));
-  let scale = 1 + (v.gear === 1 ? 0.15 : v.gear === 2 ? -0.15 : 0);
+  let scale = 1 + (v.gear === 1 ? 0.1 : v.gear === 2 ? -0.1 : 0);
   if (!facing) {
     scale *= 1 + 1.3 * v.loose; // tight blinds → steal wider
     scale *= 1 + 0.6 * v.fold - 0.3 * Math.max(0, v.icm);

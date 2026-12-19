@@ -232,9 +232,9 @@ function expertRule(x: BendCtx) {
       // thin value vs stations, pot control vs folders / in the tight gear
       const k = -1.6 * v.fold - (tag ? 0.08 : 0) + (lag ? 0.05 : 0);
       setAggr(x, k >= 0 ? a0 + (1 - a0) * Math.min(0.4, k) : a0 * Math.max(0.5, 1 + k));
-    } else if (st < 3 && (trap || v.aggr > 0.04)) {
-      // strong hands: let aggressive opponents bet into them
-      setAggr(x, a0 * (1 - (trap ? 0.35 : 0) - Math.min(0.3, 2 * Math.max(0, v.aggr))));
+    } else if (st < 3 && (v.aggr > 0.04 || (trap && v.aggr > -0.02))) {
+      // strong hands: let aggressive opponents bet into them (the trappy gear slowplays unless they are passive)
+      setAggr(x, a0 * (1 - (trap ? 0.3 : 0) - Math.min(0.3, 2 * Math.max(0, v.aggr))));
     } else if (v.fold < -0.04) setAggr(x, a0 + (1 - a0) * Math.min(0.5, -2 * v.fold));
     // sizes: bigger vs stations, smaller vs folders; all-in when the stack is short
     const big = 0.25 + clamp(-2 * v.fold, -0.15, 0.35) + (lag ? 0.08 : 0);
