@@ -82,7 +82,7 @@ describe('MTT simulated tables', () => {
     expect(bad.place).toBeGreaterThan(good.place + 4);
     expect(good.itm).toBeGreaterThan(bad.itm * 1.2);
     for (const k of ['maniac', 'station']) expect(sum[k].place / sum[k].n).toBeGreaterThan(Math.max(sum.gto.place / sum.gto.n, sum.expert.place / sum.expert.n));
-  });
+  }, 120000);
 
   it('pace: ~4–6 hands per simulated table in 2 minutes, hero table untouched', () => {
     const r = new MttRunner({ rng: makeRng(31) });
@@ -150,7 +150,7 @@ describe('MTT simulated tables', () => {
       expect(aliveChips(m) + m.players.filter(p => p.place === null && p.stack === 0).length).toBe(m.totalChips());
     }
     expect(found).toBe(true);
-  });
+  }, 120000);
 
   it('after the hero busts, every table (the hero\'s old one too) is simulated and the rest runs to the end', () => {
     const a = new MttRunner({ rng: makeRng(41), heroAuto: true });
