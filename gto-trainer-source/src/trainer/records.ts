@@ -91,12 +91,14 @@ export function categoryOfFeedback(f: Feedback): string {
   const a = f.advice;
   if (a.source !== 'solver') return 'Ước lượng';
   if (f.basis === 'exploit') return `Cash khai thác: ${['preflop', 'flop', 'turn', 'river'][f.street] ?? 'river'}`;
+  // the raise-ladder kinds come from the cash data, or (game 'tour') the deep tournament data (> 50bb, BB ante)
+  const ladder = a.game === 'tour' ? 'Giải đấu sâu' : 'Cash';
   switch (a.kind) {
-    case 'rfi': return 'Cash: RFI';
-    case 'vsOpen': return 'Cash: đối mặt open';
-    case 'vs3bet': return 'Cash: đối mặt 3bet';
-    case 'vs4bet': return 'Cash: đối mặt 4bet';
-    case 'vs5bet': return 'Cash: đối mặt 5bet';
+    case 'rfi': return `${ladder}: RFI`;
+    case 'vsOpen': return `${ladder}: đối mặt open`;
+    case 'vs3bet': return `${ladder}: đối mặt 3bet`;
+    case 'vs4bet': return `${ladder}: đối mặt 4bet`;
+    case 'vs5bet': return `${ladder}: đối mặt 5bet`;
     case 'open': return a.exact ? CATEGORIES[0] : CATEGORIES[2];
     case 'call': return a.exact ? CATEGORIES[1] : CATEGORIES[4];
     case 'vsRaise': return CATEGORIES[3];

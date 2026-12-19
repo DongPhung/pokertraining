@@ -1309,11 +1309,13 @@ function reviewMainHTML(rec: HandRecord | null): string {
       const hole = [r.deck[holeIndex(r, r.heroSeat, 0)], r.deck[holeIndex(r, r.heroSeat, 1)]];
       const net = r.heroNet / r.bb;
       const dots = r.feedback.map(f => gradeDot(f.grade)).join('');
-      const loss = r.feedback.reduce((a, f) => a + f.evLoss, 0);
+      // losses can be in $ (ICM spots) and bb (cash / deep tournament spots) within one hand: sum each unit apart
+      const lossBy = (u: string) => r.feedback.reduce((a, f) => a + ((f.unit ?? (r.game === 'cash' ? 'bb' : '$')) === u ? f.evLoss : 0), 0);
+      const lossTxt = ['$', 'bb'].map(u => [u, lossBy(u)] as const).filter(([, x]) => x > 0.05).map(([u, x]) => `-${fmtLoss(x, u)}`).join(' ');
       return `<button class="hrow" data-act="review-open" data-id="${r.id}">
         <span class="hn">#${r.handNo}<small>${r.game === 'cash' ? 'Cash' : 'L' + r.level}</small></span><span class="hp">${pos}</span><span class="hc">${handCardsText(hole)}</span>
         <span class="hnet ${net > 0 ? 'pos' : net < 0 ? 'neg' : ''}">${net > 0 ? '+' : ''}${net.toFixed(1)}bb</span>
-        <span class="hd">${dots}${loss > 0.05 ? `<small>-${fmtLoss(loss, r.game === 'cash' ? 'bb' : '$')}</small>` : ''}</span></button>`;
+        <span class="hd">${dots}${lossTxt ? `<small>${lossTxt}</small>` : ''}</span></button>`;
     }).join('');
     return `<div class="panel"><h3><span class="grow">Lịch sử ván (${list.length})</span><button class="chip-toggle" data-act="clear-data">Xoá dữ liệu</button></h3><div class="hlist">${rows}</div>
       <div class="note" style="margin-top:8px">Lưu tối đa 120 ván gần nhất. Chấm: ${gradeDot('good')} chuẩn ${gradeDot('mixed')} chấp nhận ${gradeDot('small')} sai nhẹ ${gradeDot('big')} sai nặng ${gradeDot('info')} ước lượng.</div></div>`;
