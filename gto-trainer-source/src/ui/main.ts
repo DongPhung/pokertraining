@@ -122,6 +122,14 @@ function ctxNow(): AdvisorCtx {
   if (S.mode === 'tour' && S.t) return { payouts: payoutsNow(), rng, profiles: S.t.seatMap.map(i => S.tourProfiles[i] ?? 'gto'), hero: S.heroSeat };
   return { payouts: payoutsNow(), rng };
 }
+/**
+ * Context for the hand model and the hero's advice: in a tournament the bots' types stay hidden, so ranges
+ * and solves model every player as GTO (bots still bend their own actions through ctxNow()).
+ */
+function modelCtx(): AdvisorCtx {
+  const c = ctxNow();
+  return c.profiles ? { ...c, profiles: undefined, hero: undefined } : c;
+}
 const unitOf = (a: { unit?: string } | null | undefined) => (a?.unit === 'bb' ? 'bb' : '$');
 function fmtEV(x: number, unit: string) { return unit === 'bb' ? `${x >= 0 ? '' : '-'}${Math.abs(x).toFixed(2)}bb` : money(x * PRIZE_POOL); }
 function fmtLoss(x: number, unit: string) { return unit === 'bb' ? `${x.toFixed(2)}bb` : money(x); }
@@ -188,7 +196,7 @@ function nextHand() {
   S.advice = null; S.showHint = false;
   const h = S.hand!;
   S.model?.dispose();
-  S.model = new HandModel(h, ctxNow());
+  S.model = new HandModel(h, modelCtx());
   const isCash = S.mode === 'cash';
   S.rec = {
     id: Date.now(), ts: Date.now(), game: isCash ? 'cash' : 'tour',
@@ -225,7 +233,7 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
       }
     }
   }
-  if (!a) a = advise(h, seat, ctxNow());
+  if (!a) a = advise(h, seat, seat === S.heroSeat ? modelCtx() : ctxNow());
   // cash and tournament bots bend postflop play toward their profile
   if (isPlay() && seat !== S.heroSeat && h.street > 0) {
     const prof = seatProfile(ctxNow(), seat);
