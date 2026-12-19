@@ -13,6 +13,7 @@ import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flop
 import { profilePostflop } from './profiles';
 import { comboStrengths } from './strength';
 import type { BendHand } from './profileBend';
+import { seatProfile } from './tourProfiles';
 import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
 import { preflopRanges, probOf, FLOOR } from './rangeInfer';
 import { matchOption } from '../trainer/trainer';
@@ -356,9 +357,10 @@ export class HandModel {
 
   /** The policy a combo of `seat` follows as the model believes (profile applied for bots). */
   private bend(seat: number, adv: Advice | undefined, hand?: () => BendHand | null): Advice | undefined {
-    const cash = this.ctx.cash;
-    if (!adv || !cash || seat === cash.hero) return adv;
-    return profilePostflop(adv, cash.profiles[seat] ?? 'gto', hand);
+    const hero = this.ctx.cash ? this.ctx.cash.hero : this.ctx.hero;
+    if (!adv || seat === hero) return adv;
+    // bots (cash and tournament): their profile; GTO bots get the river value guard only
+    return profilePostflop(adv, seatProfile(this.ctx, seat), hand);
   }
 
   /** Strength of every combo of `seat`'s range vs the opponent's range on the current board (flop range tracking). */

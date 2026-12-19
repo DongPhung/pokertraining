@@ -5,6 +5,8 @@ import { eqVsRange, STRENGTH_PCT, topRange } from '../gto/equity';
 import { solvePushFold, type PushFoldSpot } from '../gto/pushfold';
 import { solvePreflop, OF, OR, OS, RF, RC, RS } from '../gto/preflop';
 import { cashAdvice, type CashCtx } from './cashAdvisor';
+import type { Profile } from './profiles';
+import { seatProfile, tourPreflop } from './tourProfiles';
 
 export const PUSHFOLD_MAX_BB = 15;
 export const PREFLOP_MAX_BB = 50;
@@ -78,6 +80,10 @@ export interface AdvisorCtx {
   payouts: number[]; // remaining payouts as fraction of prize pool (index 0 = 1st)
   rng: () => number;
   cash?: CashCtx;
+  /** tournament: each hand seat's bot type (hidden from the player); cash uses cash.profiles instead */
+  profiles?: Profile[];
+  /** tournament: the hero's hand seat (always plays GTO) */
+  hero?: number;
 }
 
 export const COLORS = { raise: '#e6b450', allin: '#ef6461', call: '#4fd1a5' };
@@ -135,7 +141,10 @@ const bbStr = (chips: number, bb: number) => (Math.round((chips / bb) * 10) / 10
 /** Preflop advice for an arbitrary hand class at the current decision (used to infer ranges). */
 export function adviseClass(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advice {
   if (ctx.cash) return cashAdvice(h, seat, hc, ctx.cash) ?? preflopHeuristic(h, seat, hc, ctx);
-  return solverAdvice(h, seat, hc, ctx) ?? preflopHeuristic(h, seat, hc, ctx);
+  const gto = (c: number) => solverAdvice(h, seat, c, ctx) ?? preflopHeuristic(h, seat, c, ctx);
+  // tournament bots: the solver's answer bent toward the seat's (hidden) type
+  const p = seatProfile(ctx, seat);
+  return p === 'gto' ? gto(hc) : tourPreflop(h, seat, hc, p, gto);
 }
 
 export function advise(h: Hand, seat: number, ctx: AdvisorCtx): Advice {
@@ -144,9 +153,7 @@ export function advise(h: Hand, seat: number, ctx: AdvisorCtx): Advice {
     if (h.street === 0) return cashAdvice(h, seat, hc, ctx.cash) ?? preflopHeuristic(h, seat, hc, ctx);
     return postflopHeuristic(h, seat, hc, ctx);
   }
-  const s = solverAdvice(h, seat, hc, ctx);
-  if (s) return s;
-  return h.street === 0 ? preflopHeuristic(h, seat, hc, ctx) : postflopHeuristic(h, seat, hc, ctx);
+  return h.street === 0 ? adviseClass(h, seat, hc, ctx) : postflopHeuristic(h, seat, hc, ctx);
 }
 
 function solverAdvice(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advice | null {

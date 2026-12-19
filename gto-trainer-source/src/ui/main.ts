@@ -12,6 +12,7 @@ import { HandModel, setTreeMode, setFlopMode, FULL_TREE_MAX_BENCH_MS, type TreeM
 import { CashTable, CASH_BB, hudLine, allInAdjustedNet, emptyHud, type HudStats } from '../engine/cash';
 import { profilePostflop, PROFILE_INFO, type Profile } from '../bot/profiles';
 import { botHandAt, completeOptions } from '../bot/botHand';
+import { pickTourProfiles, revealLine, seatProfile } from '../bot/tourProfiles';
 import { simulateCash } from '../sim/cashSim';
 import type { AdvisorCtx } from '../bot/advisor';
 import { gradeDecision, updateStats, GRADE_TEXT, type Feedback, type SessionStats } from '../trainer/trainer';
@@ -40,6 +41,8 @@ const rng = makeRng();
 const S = {
   mode: 'tour' as Mode,
   t: null as Tournament | null,
+  /** tournament bot types by player id (hidden until the tournament ends) */
+  tourProfiles: [] as Profile[],
   hand: null as Hand | null,
   names: [] as string[], // by hand seat
   slots: [] as number[], // slot per hand seat
@@ -115,6 +118,8 @@ function ctxNow(): AdvisorCtx {
     return { payouts: [1], rng, cash: { depth: S.cash.depth, profiles: S.cash.table.seats.map(x => x.profile as Profile), hero: S.heroSeat, exploit: S.set.exploit !== 'off' } };
   }
   if (isCashDrill()) return { payouts: [1], rng, cash: { depth: S.drillCfg.cashDepth, profiles: S.names.map(() => 'gto' as Profile), hero: S.heroSeat } };
+  // tournament: bots play their (hidden) types; the hero's trainer stays GTO
+  if (S.mode === 'tour' && S.t) return { payouts: payoutsNow(), rng, profiles: S.t.seatMap.map(i => S.tourProfiles[i] ?? 'gto'), hero: S.heroSeat };
   return { payouts: payoutsNow(), rng };
 }
 const unitOf = (a: { unit?: string } | null | undefined) => (a?.unit === 'bb' ? 'bb' : '$');
@@ -159,6 +164,7 @@ function newTournament() {
   S.mode = 'tour';
   S.modal = null;
   S.t = new Tournament({ names: ['Bạn', ...BOT_NAMES], rng, handsPerLevel: 10 });
+  S.tourProfiles = pickTourProfiles(S.t.players.length, S.set.tourBots ?? 'random', rng);
   nextHand();
 }
 
@@ -220,9 +226,9 @@ async function getAdvice(h: Hand, seat: number): Promise<Advice> {
     }
   }
   if (!a) a = advise(h, seat, ctxNow());
-  // cash bots bend postflop play toward their profile
+  // cash and tournament bots bend postflop play toward their profile
   if (isPlay() && seat !== S.heroSeat && h.street > 0) {
-    const prof: Profile = S.mode === 'cash' && S.cash ? S.cash.table.seats[seat].profile as Profile : 'gto';
+    const prof = seatProfile(ctxNow(), seat);
     // GTO bots: only the river value guard (no fold / check-back / flat with the top of the range)
     if (prof !== 'gto' || h.street === 3) a = profilePostflop(completeOptions(a, h, seat), prof, await botHandAt(h, seat, rng, m));
   }
@@ -532,7 +538,8 @@ function endTournament() {
   S.modal = {
     title: place === 1 ? 'Vô địch!' : `Bạn về hạng ${place}`,
     big: money(t.prizeFor(place)),
-    text: `Sau ${t.handNo} ván. Trainer: ${S.stats.graded} quyết định được chấm, ${S.stats.mistakes} lỗi, tổng EV mất ${money(S.stats.evLoss)}.`,
+    text: `Sau ${t.handNo} ván. Trainer: ${S.stats.graded} quyết định được chấm, ${S.stats.mistakes} lỗi, tổng EV mất ${money(S.stats.evLoss)}.`
+      + `<br><br><b>Kiểu của các bot:</b> ${revealLine(t.players.map(p => p.name), S.tourProfiles, p => PROFILE_INFO[p].name)}`,
   };
   render();
 }
@@ -1201,6 +1208,8 @@ function settingsHTML(): string {
       <div class="cfg-row"><span>Trainer</span>${ck('trainer', st.trainer, 'Chấm từng quyết định')}</div>
       <div class="cfg-row"><span>Tốc độ bot</span>${sel('speed', [['slow', 'Chậm'], ['normal', 'Thường'], ['fast', 'Nhanh']], st.speed)}</div>
       <div class="cfg-row"><span>Sang ván mới</span>${sel('autoNext', [[0, 'Bấm tay'], [2, 'Tự động sau 2 giây'], [4, 'Tự động sau 4 giây']], st.autoNext)}</div>
+      <div class="cfg-row"><span>Kiểu bot (Giải đấu)</span>${sel('tourBots', [['random', 'Ngẫu nhiên (ẩn kiểu)'], ['gto', 'Toàn GTO']], st.tourBots ?? 'random')}</div>
+      <div class="note">Ngẫu nhiên: mỗi bot trong giải được chia một kiểu (GTO, Nit, Calling station, Maniac…) nhưng không hiện ra, để bạn tự đọc đối thủ. Kiểu của từng bot hiện ở màn kết quả khi giải kết thúc. Áp dụng từ giải mới.</div>
       <div class="cfg-row"><span>Lật bài bot khi hết ván</span>${sel('revealBots', [['dealt', 'Mọi ván bạn được chia bài'], ['stayed', 'Chỉ khi bạn chưa fold'], ['off', 'Tắt (chỉ lật khi showdown)']], st.revealBots)}</div>
       <div class="cfg-row"><span>Đơn vị</span>${sel('unit', [['bb', 'Big blind (bb)'], ['chips', 'Chip']], st.unit)}</div>
       <div class="cfg-row"><span>Cây cược turn/river</span>${sel('tree', [['auto', 'Tự động (theo tốc độ máy)'], ['compact', 'Gọn, nhanh (turn 66%)'], ['full', 'Đầy đủ (33/75/125%, raise 2.5x)']], st.tree)}</div>

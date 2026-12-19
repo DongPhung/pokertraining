@@ -245,8 +245,10 @@ export interface Settings {
   flop: 'auto' | 'book' | 'solve' | 'off'; // heads-up flop: pre-solved data / solve at the table / equity policy
   /** cash: best response vs the bots postflop (grade: grade against it; show: show it, grade GTO; off: neither, no extra flop solves) */
   exploit: 'grade' | 'show' | 'off';
+  /** tournament bots: a random mix of (hidden) types, or all GTO; applies from the next tournament */
+  tourBots: 'random' | 'gto';
   revealBots: 'dealt' | 'stayed' | 'off'; // tour/cash: flip every bot's hole cards once the hand ends (dealt: any hand the hero is dealt into; stayed: only if the hero didn't fold)
 }
-export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto', flop: 'auto', exploit: 'grade', revealBots: 'dealt' };
+export const DEFAULT_SETTINGS: Settings = { trainer: true, speed: 'normal', autoNext: 0, unit: 'bb', fourColor: true, vibrate: true, ffFold: true, posColor: true, actionFx: true, tree: 'auto', flop: 'auto', exploit: 'grade', revealBots: 'dealt', tourBots: 'random' };
 export function loadSettings(): Settings { return { ...DEFAULT_SETTINGS, ...load<Partial<Settings>>(KEY_SET, {}) }; }
 export function saveSettings(s: Settings) { save(KEY_SET, s); }
