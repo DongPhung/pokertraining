@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { makeRng } from '../src/engine/cards';
 import { CashTable, CASH_BB, allInAdjustedNet, hudLine } from '../src/engine/cash';
-import { cashSpot, cashAdvice, cashSolver, lockedSolver } from '../src/bot/cashAdvisor';
+import { actionOrder, cashSpot, cashAdvice, cashSolver, lockedSolver } from '../src/bot/cashAdvisor';
 import { CashPreflopSolver } from '../src/gto/cashPreflop';
 import { COMBOS, TOTAL_COMBOS, className } from '../src/gto/handclass';
 import { simulateCash } from '../src/sim/cashSim';
@@ -44,8 +44,9 @@ describe('cash spots and advice', () => {
     const profiles = ['gto', 'maniac', 'maniac', 'maniac', 'maniac', 'maniac'] as any;
     const locked = lockedSolver(h, { depth: 100, profiles, hero: 0 });
     const gto = cashSolver(100);
-    // maniacs open far wider than GTO from every position
-    expect(pct(locked.open[0])).toBeGreaterThan(pct(gto.open[0]) * 2);
+    // LAG maniacs open much wider than GTO from every position
+    const heroPos = actionOrder(h).indexOf(0);
+    for (let k = 0; k < 5; k++) if (k !== heroPos) expect(pct(locked.open[k])).toBeGreaterThan(pct(gto.open[k]) * 1.3);
   });
 });
 

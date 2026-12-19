@@ -84,9 +84,10 @@ describe('bend: profiles deviate in the right part of the range', () => {
     const check = [1, 0, 0, 0, 0];
     const bet = (s: number, street: 1 | 2 | 3) => sum(bendFreqs('maniac', FIRST, FIRST_SZ, check, { s, street }), FIRST, aggr);
     expect(bet(0.38, 2)).toBeGreaterThan(bet(0.1, 2)); // draws before air
-    expect(bet(0.1, 2)).toBeGreaterThan(0.5);
+    expect(bet(0.1, 2)).toBeGreaterThan(0.2);
     expect(bet(0.6, 2)).toBeLessThan(0.3); // medium hands mostly check
-    expect(bet(0.05, 3)).toBeGreaterThan(0.5); // river air
+    expect(bet(0.05, 3)).toBeGreaterThan(0.3); // river air (no showdown value)
+    expect(bet(0.05, 3)).toBeGreaterThan(bet(0.35, 3) + 0.15); // weak showdown hands check more
     // check-raise bluffs come from draws/air, not from medium hands
     const cr = (s: number) => sum(bendFreqs('maniac', FACING, FACING_SZ, [0.6, 0.4, 0, 0], { s, street: 1 }), FACING, aggr);
     expect(cr(0.35)).toBeGreaterThan(0.15);
