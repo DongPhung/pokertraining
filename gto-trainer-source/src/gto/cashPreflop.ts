@@ -18,6 +18,10 @@ const F = 0, C = 1, R = 2;
 export interface CashTree {
   n: number;
   depth: number; // effective stack in bb
+  /** BB ante in bb, posted by the BB as dead money (tournaments). Default 0 = cash. */
+  ante?: number;
+  /** two players only: the SB is the button, so it is in position postflop (default false = 6-max seat order) */
+  headsUp?: boolean;
 }
 
 const G = {
@@ -37,6 +41,8 @@ type Strat3 = [Float64Array, Float64Array, Float64Array];
 export class CashPreflopSolver {
   readonly n: number;
   readonly depth: number;
+  readonly ante: number;
+  readonly headsUp: boolean;
   readonly blind: number[]; // by order index
   readonly O: number[]; // open size per opener
   readonly T: number[][]; // 3bet size [k][m] (capped at depth)
@@ -54,15 +60,18 @@ export class CashPreflopSolver {
 
   constructor(tree: CashTree) {
     const n = (this.n = tree.n), D = (this.depth = tree.depth);
+    this.ante = tree.ante ?? 0;
+    this.headsUp = !!tree.headsUp && n === 2;
     this.blind = Array.from({ length: n }, (_, i) => (i === n - 2 ? 0.5 : i === n - 1 ? 1 : 0));
     this.O = Array.from({ length: n }, (_, k) => (k === n - 2 ? 3 : 2.5));
-    const postIdx = (i: number) => (i <= n - 3 ? i + 2 : i - (n - 2));
+    // postflop order: SB first … BTN last (heads-up the SB is the button and acts last)
+    const postIdx = (i: number) => (this.headsUp ? n - 1 - i : i <= n - 3 ? i + 2 : i - (n - 2));
     this.ipM = Array.from({ length: n }, (_, k) => Array.from({ length: n }, (_, m) => postIdx(m) > postIdx(k)));
     this.T = this.O.map((o, k) => Array.from({ length: n }, (_, m) => Math.min(D, (this.ipM[k][m] ? 3 : 4) * o)));
     this.t3AllIn = this.T.map(r => r.map(t => t >= 0.45 * D));
     this.Fr = this.T.map((r, k) => r.map((t, m) => (this.t3AllIn[k][m] ? D : Math.min(D, 2.2 * t))));
     this.t4AllIn = this.Fr.map((r, k) => r.map((f, m) => this.t3AllIn[k][m] || f >= 0.45 * D));
-    const totalBlinds = this.blind.reduce((a, b) => a + b, 0);
+    const totalBlinds = this.blind.reduce((a, b) => a + b, 0) + this.ante; // the ante is dead money
     this.dead = Array.from({ length: n }, (_, k) => Array.from({ length: n }, (_, m) => totalBlinds - this.blind[k] - this.blind[m]));
     const mk = (v: number) => new Float64Array(N).fill(v);
     const s3 = (f: number, c: number, r: number): Strat3 => [mk(f), mk(c), mk(r)];
@@ -208,7 +217,7 @@ export class CashPreflopSolver {
       v += reach * (q.pC1 * called + q.pR1 * v2val);
       reach *= q.pF1;
     }
-    const steal = this.blind.reduce((a, b) => a + b, 0) - this.blind[k];
+    const steal = this.blind.reduce((a, b) => a + b, 0) + this.ante - this.blind[k];
     v += reach * steal;
     return [-this.blind[k], v];
   }
@@ -252,6 +261,7 @@ export class CashPreflopSolver {
     };
     return {
       n: this.n, depth: this.depth, iterations: this.iterations,
+      ...(this.ante ? { ante: this.ante } : {}), ...(this.headsUp ? { headsUp: true } : {}),
       open: this.open.slice(0, this.n - 1).map(q),
       n1: pairs((k, m) => this.n1[k][m].map(q)),
       n2: pairs((k, m) => this.n2[k][m].map(q)),
@@ -261,7 +271,7 @@ export class CashPreflopSolver {
   }
 
   static fromData(d: CashPreflopData): CashPreflopSolver {
-    const s = new CashPreflopSolver({ n: d.n, depth: d.depth });
+    const s = new CashPreflopSolver({ n: d.n, depth: d.depth, ante: d.ante, headsUp: d.headsUp });
     const u = (str: string) => Float64Array.from(unb64(str), x => x / 255);
     d.open.forEach((x, k) => { s.open[k] = u(x); });
     for (const [key, arr] of Object.entries(d.n1)) { const [k, m] = key.split('_').map(Number); s.n1[k][m] = arr.map(u) as Strat3; }
@@ -274,7 +284,7 @@ export class CashPreflopSolver {
 
   /** Deep copy (for node-locking opponents to profile strategies). */
   clone(): CashPreflopSolver {
-    const s = new CashPreflopSolver({ n: this.n, depth: this.depth });
+    const s = new CashPreflopSolver({ n: this.n, depth: this.depth, ante: this.ante, headsUp: this.headsUp });
     const c = (a: Float64Array) => a.slice();
     s.open = this.open.map(c);
     s.n1 = this.n1.map(r => r.map(x => x.map(c) as Strat3));
@@ -291,6 +301,7 @@ export class CashPreflopSolver {
 
 export interface CashPreflopData {
   n: number; depth: number; iterations: number;
+  ante?: number; headsUp?: boolean;
   open: string[];
   n1: Record<string, string[]>; n2: Record<string, string[]>; n3: Record<string, string[]>; n4: Record<string, string[]>;
 }

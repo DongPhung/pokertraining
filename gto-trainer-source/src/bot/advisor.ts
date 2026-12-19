@@ -10,6 +10,7 @@ import { seatProfile, tourPreflop } from './tourProfiles';
 import { expertPreflop } from './expert';
 import type { ExpertView } from './profileBend';
 import { multiwayAdvice } from './multiway';
+import { tourDeepAdvice } from './tourDeepAdvisor';
 
 export const PUSHFOLD_MAX_BB = 15;
 export const PREFLOP_MAX_BB = 50;
@@ -151,7 +152,7 @@ export function adviseClass(h: Hand, seat: number, hc: number, ctx: AdvisorCtx):
   const cash = ctx.cash;
   const gto = cash
     ? (c: number) => cashAdvice(h, seat, c, cash) ?? preflopHeuristic(h, seat, c, ctx)
-    : (c: number) => solverAdvice(h, seat, c, ctx) ?? preflopHeuristic(h, seat, c, ctx);
+    : (c: number) => tourDeepAdvice(h, c) ?? solverAdvice(h, seat, c, ctx) ?? preflopHeuristic(h, seat, c, ctx);
   // expert bots (cash and tournament): the GTO answer for a range widened / tightened by its read of the table
   if (p === 'expert') return expertPreflop(h, seat, hc, ctx.expert?.(h, seat) ?? null, gto);
   if (cash) return gto(hc);

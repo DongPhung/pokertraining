@@ -85,9 +85,13 @@ export function lockedSolver(h: Hand, ctx: CashCtx): CashPreflopSolver {
 
 const bbStr = (x: number) => `${Math.round(x * 10) / 10}bb`;
 
-interface NodeView { labels: string[]; keys: AdviceOption['key'][]; actions: Action[]; freqs: number[]; evs: number[]; layers: GridLayer[]; kind: Advice['kind']; note: string }
+export interface NodeView { labels: string[]; keys: AdviceOption['key'][]; actions: Action[]; freqs: number[]; evs: number[]; layers: GridLayer[]; kind: Advice['kind']; note: string }
 
-function nodeView(s: CashPreflopSolver, sp: CashNode, h: Hand, hc: number, withEV: boolean): NodeView {
+/**
+ * `off`: tree index of the table's first seat (6 - n for a short-handed table solved with the 6-max tree);
+ * `label`: prefix of the note ("Cash" by default).
+ */
+export function nodeView(s: CashPreflopSolver, sp: CashNode, h: Hand, hc: number, withEV: boolean, off = 0, label = 'Cash'): NodeView {
   const L = h.legal();
   const bb = h.bb;
   const to = (x: number) => Math.min(L.maxTo, Math.max(L.minTo, Math.round(x * bb)));
@@ -97,7 +101,7 @@ function nodeView(s: CashPreflopSolver, sp: CashNode, h: Hand, hc: number, withE
     const o = s.open[sp.k];
     const ev = E ? s.ev0(E, sp.k, hc) : [0, 0];
     return {
-      kind: 'rfi', note: `Cash ${s.depth}bb · mở đầu tiên (RFI)`,
+      kind: 'rfi', note: `${label} ${s.depth}bb · mở đầu tiên (RFI)`,
       labels: ['Fold', `Raise ${bbStr(s.O[sp.k])}`], keys: ['fold', 'raise'],
       actions: [{ type: 'fold' }, { type: 'raise', to: to(s.O[sp.k]) }],
       freqs: [1 - o[hc], o[hc]], evs: ev,
@@ -109,7 +113,7 @@ function nodeView(s: CashPreflopSolver, sp: CashNode, h: Hand, hc: number, withE
     const c = s.n4[k][m];
     const ev = E ? s.ev4(E, k, m, hc) : [0, 0];
     return {
-      kind: 'vs5bet', note: `Cash ${s.depth}bb · đối mặt 5bet all-in`, labels: ['Fold', 'Call'], keys: ['fold', 'call'],
+      kind: 'vs5bet', note: `${label} ${s.depth}bb · đối mặt 5bet all-in`, labels: ['Fold', 'Call'], keys: ['fold', 'call'],
       actions: [{ type: 'fold' }, { type: 'call' }], freqs: [1 - c[hc], c[hc]], evs: ev,
       layers: [{ label: 'Call', color: COLORS.call, freq: c }],
     };
@@ -136,12 +140,12 @@ function nodeView(s: CashPreflopSolver, sp: CashNode, h: Hand, hc: number, withE
   const kind: Advice['kind'] = sp.node === 'n1' ? 'vsOpen' : sp.node === 'n2' ? 'vs3bet' : 'vs4bet';
   const what = sp.node === 'n1' ? 'open' : sp.node === 'n2' ? '3bet' : '4bet';
   return {
-    kind, note: `Cash ${s.depth}bb · đối mặt ${what} của ${pos[actionOrder(h)[villain]]}`, labels, keys, actions, freqs, evs,
+    kind, note: `${label} ${s.depth}bb · đối mặt ${what} của ${pos[actionOrder(h)[villain - off]]}`, labels, keys, actions, freqs, evs,
     layers: [{ label: 'Call', color: COLORS.call, freq: strat[1] }, ...(raiseAllowed ? [{ label: isAllIn ? 'All-in' : raiseName, color: isAllIn ? COLORS.allin : COLORS.raise, freq: strat[2] }] : [])],
   };
 }
 
-function snap(freqs: number[], evs: number[], gap = 0.05): number[] {
+export function snap(freqs: number[], evs: number[], gap = 0.05): number[] {
   let b = 0;
   for (let i = 1; i < evs.length; i++) if (evs[i] > evs[b]) b = i;
   const second = Math.max(...evs.filter((_, i) => i !== b), -Infinity);
