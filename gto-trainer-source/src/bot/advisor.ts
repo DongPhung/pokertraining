@@ -7,6 +7,8 @@ import { solvePreflop, OF, OR, OS, RF, RC, RS } from '../gto/preflop';
 import { cashAdvice, type CashCtx } from './cashAdvisor';
 import type { Profile } from './profiles';
 import { seatProfile, tourPreflop } from './tourProfiles';
+import { expertPreflop } from './expert';
+import type { ExpertView } from './profileBend';
 
 export const PUSHFOLD_MAX_BB = 15;
 export const PREFLOP_MAX_BB = 50;
@@ -84,6 +86,8 @@ export interface AdvisorCtx {
   profiles?: Profile[];
   /** tournament: the hero's hand seat (always plays GTO) */
   hero?: number;
+  /** expert bots: what the bot in `seat` knows at its current decision (from its per-seat state; see expert.ts) */
+  expert?: (h: Hand, seat: number) => ExpertView | null;
 }
 
 export const COLORS = { raise: '#e6b450', allin: '#ef6461', call: '#4fd1a5' };
@@ -140,19 +144,20 @@ const bbStr = (chips: number, bb: number) => (Math.round((chips / bb) * 10) / 10
 
 /** Preflop advice for an arbitrary hand class at the current decision (used to infer ranges). */
 export function adviseClass(h: Hand, seat: number, hc: number, ctx: AdvisorCtx): Advice {
-  if (ctx.cash) return cashAdvice(h, seat, hc, ctx.cash) ?? preflopHeuristic(h, seat, hc, ctx);
-  const gto = (c: number) => solverAdvice(h, seat, c, ctx) ?? preflopHeuristic(h, seat, c, ctx);
-  // tournament bots: the solver's answer bent toward the seat's (hidden) type
   const p = seatProfile(ctx, seat);
+  const cash = ctx.cash;
+  const gto = cash
+    ? (c: number) => cashAdvice(h, seat, c, cash) ?? preflopHeuristic(h, seat, c, ctx)
+    : (c: number) => solverAdvice(h, seat, c, ctx) ?? preflopHeuristic(h, seat, c, ctx);
+  // expert bots (cash and tournament): the GTO answer for a range widened / tightened by its read of the table
+  if (p === 'expert') return expertPreflop(h, seat, hc, ctx.expert?.(h, seat) ?? null, gto);
+  if (cash) return gto(hc);
+  // tournament bots: the solver's answer bent toward the seat's (hidden) type
   return p === 'gto' ? gto(hc) : tourPreflop(h, seat, hc, p, gto);
 }
 
 export function advise(h: Hand, seat: number, ctx: AdvisorCtx): Advice {
   const hc = classOf(h.hole[seat][0], h.hole[seat][1]);
-  if (ctx.cash) {
-    if (h.street === 0) return cashAdvice(h, seat, hc, ctx.cash) ?? preflopHeuristic(h, seat, hc, ctx);
-    return postflopHeuristic(h, seat, hc, ctx);
-  }
   return h.street === 0 ? adviseClass(h, seat, hc, ctx) : postflopHeuristic(h, seat, hc, ctx);
 }
 

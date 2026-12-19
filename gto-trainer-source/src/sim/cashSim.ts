@@ -3,6 +3,19 @@ import { advise, sampleAction, type AdvisorCtx } from '../bot/advisor';
 import { profilePostflop, type Profile } from '../bot/profiles';
 import { botHandAt, botHandQuick, completeOptions } from '../bot/botHand';
 import { HandModel } from '../bot/handModel';
+import { expertObserve, expertView, newExpertState, type ExpertState } from '../bot/expert';
+import type { Hand } from '../engine/game';
+
+/** Expert bots' states by seat (created on demand) and the advisor hook / end-of-hand update for them. */
+function expertKit(profiles: Profile[], rng: () => number, states: Record<number, ExpertState>) {
+  const keys = profiles.map((_, i) => `s${i}`);
+  const get = (seat: number) => (profiles[seat] === 'expert' ? (states[seat] ??= newExpertState(rng)) : null);
+  return {
+    hook: (h: Hand, seat: number) => { const st = get(seat); return st ? expertView(st, h, seat, keys) : null; },
+    view: (h: Hand, seat: number) => { const st = get(seat); return st ? expertView(st, h, seat, keys) : null; },
+    observe: (h: Hand) => { profiles.forEach((p, seat) => { const st = get(seat); if (st) expertObserve(st, h, seat, keys, rng); }); },
+  };
+}
 
 export interface SimResult {
   hands: number;
@@ -15,20 +28,22 @@ export interface SimResult {
  * six GTO bots should be ≈ 0 bb/100, and GTO should beat the exploitable profiles.
  */
 export function simulateCash(profiles: Profile[], hands: number, depthBB = 100, rng: () => number = Math.random,
-  onProgress?: (done: number) => void): SimResult {
+  onProgress?: (done: number) => void, experts: Record<number, ExpertState> = {}): SimResult {
   const names = profiles.map((p, i) => `${p}${i}`);
   const t = new CashTable({ names, profiles, depthBB, rng });
   const evNet = profiles.map(() => 0);
+  const ex = expertKit(profiles, rng, experts);
   for (let n = 0; n < hands; n++) {
     const h = t.startHand();
     // every seat is a bot here; "hero" seat index is irrelevant (-1)
-    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 } };
+    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 }, expert: ex.hook };
     while (!h.finished) {
       const seat = h.toAct;
       let adv = advise(h, seat, ctx);
-      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat), profiles[seat], () => botHandQuick(h, seat, rng));
+      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat, profiles[seat]), profiles[seat], () => botHandQuick(h, seat, rng), ex.view(h, seat));
       h.act(sampleAction(adv, rng).action);
     }
+    ex.observe(h);
     for (let i = 0; i < profiles.length; i++) evNet[i] += allInAdjustedNet(h, i, rng, 300);
     t.finishHand();
     if (onProgress && n % 50 === 0) onProgress(n);
@@ -52,19 +67,21 @@ export async function simulateCashSolver(profiles: Profile[], hands: number, dep
   const t = new CashTable({ names, profiles, depthBB, rng });
   const evNet = profiles.map(() => 0);
   let solves = 0;
+  const ex = expertKit(profiles, rng, {});
   for (let n = 0; n < hands; n++) {
     const h = t.startHand();
-    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 } };
+    const ctx: AdvisorCtx = { payouts: [1], rng, cash: { depth: depthBB, profiles, hero: -1 }, expert: ex.hook };
     const m = new HandModel(h, ctx);
     while (!h.finished) {
       if (m.needsPrepare()) { await m.prepare(); solves++; }
       const seat = h.toAct;
       let adv = (await m.advise(seat)) ?? advise(h, seat, ctx);
-      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat), profiles[seat], await botHandAt(h, seat, rng, m));
+      if (h.street > 0 && (profiles[seat] !== 'gto' || h.street === 3)) adv = profilePostflop(completeOptions(adv, h, seat, profiles[seat]), profiles[seat], await botHandAt(h, seat, rng, m), ex.view(h, seat));
       const a = sampleAction(adv, rng).action;
       await m.observe(seat, a);
       h.act(a);
     }
+    ex.observe(h);
     m.dispose();
     for (let i = 0; i < profiles.length; i++) evNet[i] += allInAdjustedNet(h, i, rng, 300);
     t.finishHand();

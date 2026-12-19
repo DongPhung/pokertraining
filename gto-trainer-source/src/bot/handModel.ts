@@ -12,7 +12,7 @@ import { getBookSpot, bookHasSpot, bookEntry, mapBookAction, type BookSpot, type
 import { flopBucket, nearestRepFlop, BUCKET_NAMES, REP_FLOPS } from '../gto/flopBuckets';
 import { profilePostflop } from './profiles';
 import { comboStrengths } from './strength';
-import type { BendHand } from './profileBend';
+import { boardScare, type BendHand } from './profileBend';
 import { seatProfile } from './tourProfiles';
 import { postflopPolicy, COLORS, type Advice, type AdviceOption, type AdvisorCtx, type GridLayer } from './advisor';
 import { preflopRanges, probOf, FLOOR } from './rangeInfer';
@@ -360,7 +360,8 @@ export class HandModel {
     const hero = this.ctx.cash ? this.ctx.cash.hero : this.ctx.hero;
     if (!adv || seat === hero) return adv;
     // bots (cash and tournament): their profile; GTO bots get the river value guard only
-    return profilePostflop(adv, seatProfile(this.ctx, seat), hand);
+    const p = seatProfile(this.ctx, seat);
+    return profilePostflop(adv, p, hand, p === 'expert' ? this.ctx.expert?.(this.h, seat) ?? null : null);
   }
 
   /** Strength of every combo of `seat`'s range vs the opponent's range on the current board (flop range tracking). */
@@ -396,7 +397,7 @@ export class HandModel {
     for (let k = 0; k < oppR.length; k++) mass += oppR[k];
     if (!(mass > 1e-9)) return null;
     const combo = comboIndex(h.hole[seat][0], h.hole[seat][1]);
-    return { s: comboStrengths(h.board, [combo], oppR)[0], street: h.street as 1 | 2 | 3 };
+    return { s: comboStrengths(h.board, [combo], oppR)[0], street: h.street as 1 | 2 | 3, scare: boardScare(h.board) };
   }
 
   // ---------------- solves ----------------
@@ -538,7 +539,7 @@ export class HandModel {
       let str: Map<number, number> | null = null;
       const handOf = (k: number) => () => {
         if (!str) str = this.rangeStrengths(seat);
-        return { s: str.get(k) ?? 0.5, street: 1 as const };
+        return { s: str.get(k) ?? 0.5, street: 1 as const, scare: boardScare(this.h.board) };
       };
       for (let k = 0; k < NUM_COMBOS; k++) {
         if (!(w[k] > 0)) continue;
@@ -643,14 +644,15 @@ export class HandModel {
   }
 
   /** Hero vs a non-GTO bot heads-up in cash with the exploit view on: the bot's seat and profile. */
-  exploitTarget(): { hero: number; bot: number; profile: Exclude<Profile, 'gto'> } | null {
+  exploitTarget(): { hero: number; bot: number; profile: Exclude<Profile, 'gto' | 'expert'> } | null {
     const cash = this.ctx.cash;
     if (!cash || !cash.exploit) return null;
     this.initRanges();
     if (!this.hu || !this.hu.includes(cash.hero)) return null;
     const bot = this.hu[0] === cash.hero ? this.hu[1] : this.hu[0];
     const profile = cash.profiles[bot] ?? 'gto';
-    return profile === 'gto' ? null : { hero: cash.hero, bot, profile };
+    // the expert has no fixed leak to lock (it adapts): no exploit view against it
+    return profile === 'gto' || profile === 'expert' ? null : { hero: cash.hero, bot, profile };
   }
 
   /**

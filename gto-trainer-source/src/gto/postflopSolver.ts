@@ -1,7 +1,7 @@
 import { evaluate } from '../engine/evaluator';
 import { icm } from './icm';
 import { NUM_COMBOS, COMBO_C1, COMBO_C2, COMBO_CLASS } from './combos';
-import { bendFreqs, type BendProfile } from '../bot/profileBend';
+import { bendFreqs, boardScare, type BendProfile } from '../bot/profileBend';
 import { comboStrengths } from '../bot/strength';
 
 /**
@@ -737,9 +737,10 @@ export class PostflopSolver {
     const n = this.pl[node.p].n, nA = node.acts.length, f = new Array<number>(nA);
     const str = this.strengths(node.p, node.board);
     const street = (node.board.length - 2) as 1 | 2 | 3;
+    const scare = boardScare(node.board);
     for (let i = 0; i < n; i++) {
       for (let a = 0; a < nA; a++) f[a] = s[a][i];
-      const b = bendFreqs(L.profile, kinds, sizes, f, { s: str[i], street });
+      const b = bendFreqs(L.profile, kinds, sizes, f, { s: str[i], street, scare });
       for (let a = 0; a < nA; a++) s[a][i] = b[a];
     }
     this.lockMemo.set(node, s);

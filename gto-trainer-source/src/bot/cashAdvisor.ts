@@ -159,7 +159,8 @@ export function cashAdvice(h: Hand, seat: number, hc: number, ctx: CashCtx): Adv
   if (!sp) return null;
   const isHero = seat === ctx.hero;
   const prof = isHero ? 'gto' : ctx.profiles[seat] ?? 'gto';
-  if (!isHero && prof !== 'gto') {
+  // non-GTO profiles play their locked tables (the expert plays GTO here; it adapts in adviseClass)
+  if (!isHero && prof !== 'gto' && prof !== 'expert') {
     const locked = lockedSolver(h, ctx);
     const v = nodeView(locked, sp, h, hc, false);
     if (prof === 'station' && sp.node === 'open' && v.freqs[1] < 0.5 && STRENGTH_PCT[hc] <= 0.4 && h.legal().toCall > 0) {

@@ -8,10 +8,10 @@
 import type { Hand } from '../engine/game';
 import { STRENGTH_PCT } from '../gto/equity';
 import type { Advice, AdviceOption } from './advisor';
-import type { Profile } from './profiles';
+import { lagBluff, type Profile } from './profiles';
 
 /** Types a tournament bot can be dealt when "Kiểu bot" is Ngẫu nhiên. Add a profile here to put it in the mix. */
-export const TOUR_BOT_POOL: readonly Profile[] = ['gto', 'nit', 'station', 'maniac'];
+export const TOUR_BOT_POOL: readonly Profile[] = ['gto', 'nit', 'station', 'maniac', 'expert'];
 
 export type TourBotsMode = 'random' | 'gto';
 
@@ -55,7 +55,7 @@ export function classAtPct(p: number): number {
 const SCALE: Record<'nit' | 'station' | 'maniac', { open: number; openShort: number; facing: number; facingShort: number }> = {
   nit: { open: 1.7, openShort: 1.3, facing: 1.9, facingShort: 1.4 },
   station: { open: 0.9, openShort: 0.9, facing: 0.5, facingShort: 0.6 },
-  maniac: { open: 0.55, openShort: 0.65, facing: 0.6, facingShort: 0.7 },
+  maniac: { open: 0.62, openShort: 0.7, facing: 0.75, facingShort: 0.75 },
 };
 /** hands this strong never fold preflop, whatever the type */
 const PREMIUM_PCT = 0.02;
@@ -93,7 +93,11 @@ export function tourPreflop(h: Hand, seat: number, hc: number, p: Profile, gtoFo
     for (const i of to) opts[i].freq += tot > 0 ? moved * (opts[i].freq / tot) : moved / to.length;
   };
   if (facing && p === 'station' && pct > PREMIUM_PCT) move(aggr, call, 0.85);
-  if (facing && p === 'maniac') move(call, aggr, 0.4);
+  // LAG: polarized re-raises — suited aces / connectors that would fold become bluff raises, strong hands raise more
+  if (facing && p === 'maniac') {
+    if (lagBluff(hc) && pct <= 0.6) move(fold, aggr, 0.5);
+    if (pct <= 0.08) move(call, aggr, 0.5);
+  }
   // nobody folds a premium: give the fold share to the continuing actions
   if (pct <= PREMIUM_PCT) {
     const cont = [...aggr, ...call];
